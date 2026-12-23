@@ -56,7 +56,7 @@ flowchart LR
 | 脚本工具 | 为多模态大模型提供的核心能力 |
 | :--- | :--- |
 | **`audio_prep.py`** | • **`separate` / `analyze`**：内置 `htdemucs_6s` 六分轨分离（独立拆出 `guitar`、`bass`、`drums`、`other` 等并自动落盘缓存），基于**纯鼓轨活跃区连续节拍线性回归**消除帧量化误差（达 `0.01` BPM 精度），自动提示降调调弦并聚类全曲 4 小节重复段落（`A/B/C...`）。<br>• **`listen`**：扒谱听音神器！切出 `<=35s` 的 22kHz 轻量 WAV（确保多模态模型 100% 完整读取不截断），支持**不变调慢放（`--speed 0.7`）**、**叠加节拍器 Click** 以及混入 `other.wav` 泄露吉他。<br>• **`chord-probe`**：**精确八度和弦探测仪**！将多遍重复小节做 48-bin（`E2–D#6`）CQT 频谱平均，用理想泛音模板（`f0 + 2f0 + 3f0 + 4f0`）对高/低八度候选和弦打分排名，专治 `A5` vs `Asus4`、`D` vs `Dm` 与高低八度归属疑难杂症。 |
-| **`transcribe_notes.py`** | 基于 **Spotify Basic Pitch (ONNX)** 提取复音初稿并自动过滤 `+12/+19/+24` 半音失真泛音幽灵；加 `--crepe` 可调用 **TorchCREPE** 生成单音 Solo 推弦曲线与磁带微走音报告。 |
+| **`transcribe_notes.py`** | 基于 **Spotify Basic Pitch (ONNX)** 提取复音初稿并自动过滤 `+12/+19/+24` 半音失真泛音幽灵；加 `--crepe` 调用 **TorchCREPE full** 并将音符置信融合进初稿；`--engine muscriptor|external` 与 `--channel left|right|mid|side` 可选用户自装后端/立体声声道（不打包权重）。 |
 | **`fretboard_solver.py`** | **Viterbi 动态规划指板指法优化器**：综合把位移动代价、`<=4` 品跨度限制与空弦偏好自动分配最佳弦品；支持一键在不同调弦（`standard`、`drop_d`、`eb_standard`、`d_standard` 等）或目标把位间重新编配指法（`revoice`）。 |
 | **`gp_tool.py`** | • **`build` / `inspect` / `validate` / `ascii`**：将大模型极易读写精修的声明式 `tab.json`（`patterns + arrangement`）编译为 100% 兼容 TuxGuitar / Guitar Pro 5~8 的 `.gp5`，内置每小节拍数严格校验、多语种曲名防乱码转写与清晰的 6 线 ASCII 谱预览。<br>• **`render` / `verify`**：自动探测本地 FluidSynth + `.sf2` 音色库渲染真音色（未安装时自动无缝切换内置物理拨弦合成器兜底），输出 **`12-bin Chroma`（音名吻合度）+ `48-bin Octave-CQT`（含八度精确吻合度）** 双指标与 **左耳原曲 / 右耳合成谱立体声 A/B WAV**。一旦音名对但高/低了一个八度，立即抛出 `[!] OCTAVE WARNING`！ |
 | **`tab_pipeline.py`** | 一键串联分轨、节拍结构分析、初稿转写、`.gp5` 编译、双指标 A/B 对轨与 ASCII 预览，快速拉起单曲扒谱工作台。 |

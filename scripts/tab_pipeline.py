@@ -52,7 +52,12 @@ def main() -> int:
     parser.add_argument("--frame-th", type=float, default=0.35)
     parser.add_argument("--min-amp", type=float, default=0.22)
     parser.add_argument("--max-poly", type=int, default=4)
-    parser.add_argument("--crepe", action="store_true", help="Also generate CUDA TorchCREPE lead pitch report")
+    parser.add_argument("--crepe", action="store_true", help="Run TorchCREPE (full) and fuse into draft via confidence fusion")
+    parser.add_argument("--crepe-model", default="full", choices=["tiny", "small", "medium", "large", "full"])
+    parser.add_argument("--engine", default="basic-pitch", choices=["basic-pitch", "muscriptor", "external"])
+    parser.add_argument("--channel", default="mono", choices=["mono", "left", "right", "mid", "side"])
+    parser.add_argument("--dynamic-beats", action="store_true",
+                        help="Verify with tracked beat_times (piecewise-linear alignment)")
     parser.add_argument("--verify-bars", default="1-16", help="Bar range for A/B preview & verification (default: 1-16)")
     parser.add_argument("--ascii-bars", default="1-8", help="Bar range to print as ASCII preview (default: 1-8)")
     parser.add_argument("--bass", action="store_true", help="Also auto-transcribe bass.wav as a second draft")
@@ -103,8 +108,9 @@ def main() -> int:
         tr_cmd += ["--prefer-pos", str(args.prefer_pos)]
     if args.mix_other_gain > 0 and other_wav and Path(other_wav).exists():
         tr_cmd += ["--mix-other", str(other_wav), "--mix-gain", str(args.mix_other_gain)]
+    tr_cmd += ["--engine", args.engine, "--channel", args.channel]
     if args.crepe:
-        tr_cmd += ["--crepe", "--crepe-out", str(out_dir / "lead_crepe.json")]
+        tr_cmd += ["--crepe", "--crepe-model", args.crepe_model, "--crepe-out", str(out_dir / "lead_crepe.json")]
     run_step(tr_cmd, "2/5 AI Transcription (Basic Pitch ONNX + Fretboard DP)")
 
     # Optional Bass auto-draft
@@ -131,18 +137,18 @@ def main() -> int:
     )
 
     # 4. Verify against isolated guitar.wav + Stereo A/B WAV
-    run_step(
-        [
-            py, str(SCRIPT_DIR / "gp_tool.py"), "verify", str(draft_gp5),
-            "--ref", str(guitar_wav),
-            "--bar1-offset", str(offset_sec),
-            "--bpm", str(exact_bpm),
-            "--bars", args.verify_bars,
-            "--auto-align",
-            "--ab-out", str(ab_wav),
-        ],
-        "4/5 Audio Synthesis & Dual-Metric A/B Verification",
-    )
+    verify_cmd = [
+        py, str(SCRIPT_DIR / "gp_tool.py"), "verify", str(draft_gp5),
+        "--ref", str(guitar_wav),
+        "--bar1-offset", str(offset_sec),
+        "--bpm", str(exact_bpm),
+        "--bars", args.verify_bars,
+        "--auto-align",
+        "--ab-out", str(ab_wav),
+    ]
+    if args.dynamic_beats and prep.get("beat_grid", {}).get("beat_times"):
+        verify_cmd += ["--beat-times", str(prep_json)]
+    run_step(verify_cmd, "4/5 Audio Synthesis & Dual-Metric A/B Verification")
 
     # 5. ASCII preview
     run_step(
