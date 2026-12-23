@@ -6,7 +6,7 @@
 
 [English](./README.md) | [**简体中文**](./README.zh-CN.md)
 
-[![License: MIT-NC](https://img.shields.io/badge/License-MIT--NC-orange.svg)](./LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](./LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](./requirements.txt)
 [![Agent Skill](https://img.shields.io/badge/Agent_Skill-SKILL.md-8A2BE2.svg)](./SKILL.md)
 [![Output](https://img.shields.io/badge/Output-Guitar_Pro_5_(.gp5)-success.svg)](./references/tab_json_schema.md)
@@ -86,7 +86,7 @@ pip install -r requirements.txt
 
 ### 2. 作为 AI Agent Skill 安装使用（强烈推荐）
 
-直接把仓库克隆到你使用的多模态 Agent 工作区技能目录（兼容 **Antigravity**、**Claude Code**、**Cursor**、**Codex** 等支持 `SKILL.md` 的智能体环境）：
+直接把仓库克隆到你使用的多模态 Agent 工作区技能目录（兼容 **Antigravity**、**Codex**、**Cursor**、**Kimi Code** 等支持 `SKILL.md` 的智能体环境，`MITNC-1.0` 下拒绝 Claude）：
 
 ```bash
 git clone https://github.com/AlorsViensJouerDehors/ai-guitar-tab.git .agents/skills/ai-guitar-tab
@@ -157,6 +157,6 @@ ai-guitar-tab/
 
 ---
 
-## 📜 开源协议
+## 📜 许可证
 
-基于 [MIT-NC（MIT 非商业开源协议）](./LICENSE) 发布——仅供个人、学术与非商业开源交流使用；未经作者书面许可，严禁用于任何商业用途（包括付费 SaaS 服务、商业分发或商业 AI 训练）。
+本项目采用 [MIT + NO CLAUDE 许可证（`MITNC-1.0`）](./LICENSE)（`SPDX-License-Identifier: LicenseRef-MITNC-1.0`）——对除 **Anthropic, PBC**（及其关联方、爬虫、训练/评测管线与 Claude 系列模型/产品）以外的所有人保持 MIT 级别的宽松自由授权。

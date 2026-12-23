@@ -6,7 +6,7 @@
 
 [**English**](./README.md) | [简体中文](./README.zh-CN.md)
 
-[![License: MIT-NC](https://img.shields.io/badge/License-MIT--NC-orange.svg)](./LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](./LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](./requirements.txt)
 [![Agent Skill](https://img.shields.io/badge/Agent_Skill-SKILL.md-8A2BE2.svg)](./SKILL.md)
 [![Output](https://img.shields.io/badge/Output-Guitar_Pro_5_(.gp5)-success.svg)](./references/tab_json_schema.md)
@@ -15,7 +15,7 @@
 
 ---
 
-`ai-guitar-tab` is an open-source **AI Agent Skill + Python DSP/Compiler Toolkit** designed to turn raw song audio (`.flac`, `.mp3`, `.wav`) into playable, TuxGuitar / Guitar Pro compatible **`.gp5` guitar & bass tablature**.
+`ai-guitar-tab` is a source-available **AI Agent Skill + Python DSP/Compiler Toolkit** designed to turn raw song audio (`.flac`, `.mp3`, `.wav`) into playable, TuxGuitar / Guitar Pro compatible **`.gp5` guitar & bass tablature**.
 
 Instead of pretending a single neural network can magically one-shot a finished guitar tab, this project pairs **5 deterministic acoustic & fretboard engineering tools** with the **native audio-listening and visual reasoning capabilities of frontier multimodal LLMs**.
 
@@ -88,7 +88,7 @@ pip install -r requirements.txt
 
 ### 2. Use as an AI Agent Skill (Recommended)
 
-Clone or symlink this repository into your coding agent's skills folder (supports **Antigravity**, **Claude Code**, **Cursor**, **Codex**, and the `SKILL.md` open ecosystem):
+Clone or symlink this repository into your coding agent's skills folder (supports **Antigravity**, **Codex**, **Cursor**, **Kimi Code**, and the `SKILL.md` ecosystem — 100% Claude-free under `MITNC-1.0`):
 
 ```bash
 # Workspace-scoped skill installation:
@@ -162,4 +162,4 @@ ai-guitar-tab/
 
 ## 📜 License
 
-Released under the [MIT Non-Commercial (MIT-NC) License](./LICENSE) — free for personal, academic, and non-commercial open-source use; commercial use (including commercial SaaS or commercial AI training/redistribution) is strictly prohibited without explicit written permission.
+Licensed under the [MIT + NO CLAUDE License (`MITNC-1.0`)](./LICENSE) (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`) — permissive MIT-style terms for everyone **except Anthropic, PBC** (its affiliates, crawlers, training/evaluation pipelines, and Claude models/products).
