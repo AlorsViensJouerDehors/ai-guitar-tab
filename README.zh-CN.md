@@ -6,7 +6,7 @@
 
 [English](./README.md) | [**简体中文**](./README.zh-CN.md)
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+[![License: MIT-NC](https://img.shields.io/badge/License-MIT--NC-orange.svg)](./LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](./requirements.txt)
 [![Agent Skill](https://img.shields.io/badge/Agent_Skill-SKILL.md-8A2BE2.svg)](./SKILL.md)
 [![Output](https://img.shields.io/badge/Output-Guitar_Pro_5_(.gp5)-success.svg)](./references/tab_json_schema.md)
@@ -159,4 +159,4 @@ ai-guitar-tab/
 
 ## 📜 开源协议
 
-基于 [MIT License](./LICENSE) 协议开源。
+基于 [MIT-NC（MIT 非商业开源协议）](./LICENSE) 发布——仅供个人、学术与非商业开源交流使用；未经作者书面许可，严禁用于任何商业用途（包括付费 SaaS 服务、商业分发或商业 AI 训练）。
