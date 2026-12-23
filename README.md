@@ -98,22 +98,7 @@ git clone https://github.com/AlorsViensJouerDehors/ai-guitar-tab.git .agents/ski
 Then prompt your multimodal agent naturally:
 > *"Use `ai-guitar-tab` to transcribe `song.flac` into a playable `.gp5` guitar tab. Listen to slowed-down segments for the main riff, chorus, and solo, run `chord-probe` on ambiguous bars, and verify both Chroma and 48-bin Octave-CQT with stereo A/B audio before delivering."*
 
-### 3. Try the CLI Directly (Zero Audio Needed for Quick Sanity Check)
-
-Test the declarative `tab.json -> .gp5` compiler, validator, ASCII renderer, and audio synthesizer immediately using the included demo riff:
-
-```bash
-# Render crisp 6-line ASCII tab from declarative tab.json
-python scripts/gp_tool.py ascii examples/post_punk_riff.tab.json
-
-# Compile & round-trip validate a Guitar Pro 5 (.gp5) file
-python scripts/gp_tool.py build examples/post_punk_riff.tab.json -o output/demo_riff.gp5
-python scripts/gp_tool.py validate output/demo_riff.gp5
-
-# Revoice the tab into D Standard (whole step down) around the 4th position
-python scripts/fretboard_solver.py revoice examples/post_punk_riff.tab.json \
-  -o output/demo_d_standard.tab.json --tuning d_standard --prefer-pos 4
-```
+### 3. Try the CLI Directly
 
 Run the full pipeline + acoustic probes on a real song:
 
@@ -145,8 +130,6 @@ ai-guitar-tab/
 ├── README.md                         # English documentation
 ├── README.zh-CN.md                   # Chinese documentation (简体中文)
 ├── requirements.txt                  # Python dependencies
-├── examples/
-│   └── post_punk_riff.tab.json       # Minimal copyright-free declarative tab example
 ├── references/
 │   ├── tab_json_schema.md            # Declarative tab.json IR & articulation flags spec
 │   └── tunings_and_chords.json       # Guitar/Bass tunings, GM programs & open chord shapes

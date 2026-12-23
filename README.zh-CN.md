@@ -95,22 +95,7 @@ git clone https://github.com/AlorsViensJouerDehors/ai-guitar-tab.git .agents/ski
 然后直接用自然语言指挥你的多模态大模型：
 > *“用 `ai-guitar-tab` 帮我把这首 `song.flac` 扒成可弹的 `.gp5` 吉他谱。先跑初稿摸清节拍和段落结构，再按段落切 0.7 倍速带节拍器音频亲自精听，拿不准的和弦跑 `chord-probe`，最后过一遍 Chroma + 48-bin 八度双指标和左右耳 A/B 复听确认无误再交给我。”*
 
-### 3. 命令行直接体验（自带免版权 Demo 秒级自检）
-
-无需准备任何音频，直接用仓库自带的 `examples/post_punk_riff.tab.json` 体验声明式编译、ASCII 渲染与一键换调弦：
-
-```bash
-# 1. 渲染清晰的 6 线 ASCII 吉他谱
-python scripts/gp_tool.py ascii examples/post_punk_riff.tab.json
-
-# 2. 编译为 Guitar Pro 5 (.gp5) 并执行往返严格校验
-python scripts/gp_tool.py build examples/post_punk_riff.tab.json -o output/demo_riff.gp5
-python scripts/gp_tool.py validate output/demo_riff.gp5
-
-# 3. 用 Viterbi 动态规划一键改写为 D Standard（降全音）第 4 把位指法
-python scripts/fretboard_solver.py revoice examples/post_punk_riff.tab.json \
-  -o output/demo_d_standard.tab.json --tuning d_standard --prefer-pos 4
-```
+### 3. 命令行直接体验
 
 实战扒一首真实歌曲的常用 CLI 组合：
 
@@ -142,8 +127,6 @@ ai-guitar-tab/
 ├── README.md                         # 英文主页（默认展示，顶部可切换中文）
 ├── README.zh-CN.md                   # 简体中文主页（顶部可切换英文）
 ├── requirements.txt                  # Python 依赖清单
-├── examples/
-│   └── post_punk_riff.tab.json       # 免版权原创后朋克 Riff 声明式乐谱示例
 ├── references/
 │   ├── tab_json_schema.md            # tab.json 声明式中间格式与演奏技巧标记规范
 │   └── tunings_and_chords.json       # 常用吉他/贝斯调弦、GM 音色编号与开放和弦指型库
