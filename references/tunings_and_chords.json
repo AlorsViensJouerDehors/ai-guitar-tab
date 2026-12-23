@@ -1,0 +1,96 @@
+{
+  "tunings": {
+    "standard": {
+      "name": "Standard E",
+      "strings_high_to_low": [64, 59, 55, 50, 45, 40],
+      "labels_high_to_low": ["e4", "B3", "G3", "D3", "A2", "E2"]
+    },
+    "drop_d": {
+      "name": "Drop D",
+      "strings_high_to_low": [64, 59, 55, 50, 45, 38],
+      "labels_high_to_low": ["e4", "B3", "G3", "D3", "A2", "D2"]
+    },
+    "eb_standard": {
+      "name": "Eb Standard (Half Step Down)",
+      "strings_high_to_low": [63, 58, 54, 49, 44, 39],
+      "labels_high_to_low": ["eb4", "Bb3", "Gb3", "Db3", "Ab2", "Eb2"]
+    },
+    "d_standard": {
+      "name": "D Standard (Whole Step Down)",
+      "strings_high_to_low": [62, 57, 53, 48, 43, 38],
+      "labels_high_to_low": ["d4", "A3", "F3", "C3", "G2", "D2"]
+    },
+    "drop_c": {
+      "name": "Drop C",
+      "strings_high_to_low": [62, 57, 53, 48, 43, 36],
+      "labels_high_to_low": ["d4", "A3", "F3", "C3", "G2", "C2"]
+    },
+    "drop_c_sharp": {
+      "name": "Drop C#",
+      "strings_high_to_low": [63, 58, 54, 49, 44, 37],
+      "labels_high_to_low": ["eb4", "Bb3", "Gb3", "Db3", "Ab2", "Db2"]
+    },
+    "dadgad": {
+      "name": "DADGAD",
+      "strings_high_to_low": [62, 57, 55, 50, 45, 38],
+      "labels_high_to_low": ["d4", "A3", "G3", "D3", "A2", "D2"]
+    },
+    "open_g": {
+      "name": "Open G",
+      "strings_high_to_low": [62, 59, 55, 50, 43, 38],
+      "labels_high_to_low": ["d4", "B3", "G3", "D3", "G2", "D2"]
+    },
+    "open_d": {
+      "name": "Open D",
+      "strings_high_to_low": [62, 57, 54, 50, 45, 38],
+      "labels_high_to_low": ["d4", "A3", "F#3", "D3", "A2", "D2"]
+    },
+    "bass_standard": {
+      "name": "4-String Bass Standard",
+      "strings_high_to_low": [43, 38, 33, 28],
+      "labels_high_to_low": ["G2", "D2", "A1", "E1"]
+    },
+    "bass_drop_d": {
+      "name": "4-String Bass Drop D",
+      "strings_high_to_low": [43, 38, 33, 26],
+      "labels_high_to_low": ["G2", "D2", "A1", "D1"]
+    },
+    "bass_eb": {
+      "name": "4-String Bass Eb",
+      "strings_high_to_low": [42, 37, 32, 27],
+      "labels_high_to_low": ["Gb2", "Db2", "Ab1", "Eb1"]
+    }
+  },
+  "gm_instruments": {
+    "acoustic_nylon": 24,
+    "acoustic_steel": 25,
+    "electric_jazz": 26,
+    "electric_clean": 27,
+    "electric_muted": 28,
+    "overdriven_guitar": 29,
+    "distortion_guitar": 30,
+    "guitar_harmonics": 31,
+    "acoustic_bass": 32,
+    "electric_bass_finger": 33,
+    "electric_bass_pick": 34,
+    "fretless_bass": 35,
+    "slap_bass": 36
+  },
+  "common_open_shapes_standard": {
+    "C": [0, 1, 0, 2, 3, -1],
+    "D": [2, 3, 2, 0, -1, -1],
+    "Dm": [1, 3, 2, 0, -1, -1],
+    "E": [0, 0, 1, 2, 2, 0],
+    "Em": [0, 0, 0, 2, 2, 0],
+    "F": [1, 1, 2, 3, 3, 1],
+    "G": [3, 0, 0, 0, 2, 3],
+    "A": [0, 2, 2, 2, 0, -1],
+    "Am": [0, 1, 2, 2, 0, -1],
+    "Am7": [0, 1, 0, 2, 0, -1],
+    "Em7": [0, 3, 0, 2, 2, 0],
+    "Cadd9": [3, 3, 0, 2, 3, -1],
+    "Dsus2": [0, 3, 2, 0, -1, -1],
+    "Asus2": [0, 0, 2, 2, 0, -1],
+    "B7": [2, 0, 2, 1, 2, -1]
+  }
+}

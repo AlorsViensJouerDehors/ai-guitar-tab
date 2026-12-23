@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""
+End-to-End Guitar Pro Transcription Draft & Verification Pipeline for ai-guitar-tab.
+
+Orchestrates:
+  1. audio_prep.py       (Demucs stem cache -> BPM/Downbeat/Key/4-bar phrase map)
+  2. transcribe_notes.py (Basic Pitch ONNX + optional TorchCREPE -> draft.tab.json)
+  3. gp_tool.py build    (compile draft.tab.json -> draft.gp5 with validation)
+  4. gp_tool.py verify   (Synth render + Chroma/48-bin Octave-CQT scoring + Stereo L/R A/B preview)
+  5. gp_tool.py ascii    (show first 8 bars ASCII tab for immediate review)
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+
+sys.path.insert(0, str(SCRIPT_DIR))
+from audio_prep import TAB_CACHE_ROOT, safe_slug
+
+
+def run_step(cmd: list[str], label: str) -> str:
+    print(f"\n>>> [{label}]", flush=True)
+    res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if res.stdout:
+        print(res.stdout.strip())
+    if res.returncode != 0:
+        if res.stderr:
+            print(res.stderr.strip(), file=sys.stderr)
+        raise RuntimeError(f"Step '{label}' failed (exit {res.returncode})")
+    return res.stdout
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="One-command Guitar Pro draft transcription & verification pipeline")
+    parser.add_argument("audio", help="Path to source song (.flac, .mp3, .wav)")
+    parser.add_argument("--out-dir", help="Working output directory (default: .cache/tabs/<song>)")
+    parser.add_argument("--bpm", type=float, help="Override BPM (if auto BPM is half/double time)")
+    parser.add_argument("--beats-per-bar", type=int, default=4)
+    parser.add_argument("--tuning", default="standard")
+    parser.add_argument("--capo", type=int, default=0)
+    parser.add_argument("--instrument", default="electric_clean")
+    parser.add_argument("--grid", type=int, default=16, choices=[8, 16])
+    parser.add_argument("--prefer-pos", type=float, help="Target fret position bias (e.g. 5 or 7)")
+    parser.add_argument("--mix-other-gain", type=float, default=0.0, help="Blend other.wav into guitar.wav (e.g. 0.4) if lead guitar leaked")
+    parser.add_argument("--onset-th", type=float, default=0.50)
+    parser.add_argument("--frame-th", type=float, default=0.35)
+    parser.add_argument("--min-amp", type=float, default=0.22)
+    parser.add_argument("--max-poly", type=int, default=4)
+    parser.add_argument("--crepe", action="store_true", help="Also generate CUDA TorchCREPE lead pitch report")
+    parser.add_argument("--verify-bars", default="1-16", help="Bar range for A/B preview & verification (default: 1-16)")
+    parser.add_argument("--ascii-bars", default="1-8", help="Bar range to print as ASCII preview (default: 1-8)")
+    parser.add_argument("--bass", action="store_true", help="Also auto-transcribe bass.wav as a second draft")
+    args = parser.parse_args()
+
+    audio_path = Path(args.audio).resolve()
+    out_dir = Path(args.out_dir) if args.out_dir else (TAB_CACHE_ROOT / safe_slug(audio_path.stem))
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    py = sys.executable
+    prep_json = out_dir / "prep.json"
+    draft_json = out_dir / "draft_guitar.tab.json"
+    draft_gp5 = out_dir / "draft_guitar.gp5"
+    ab_wav = out_dir / "verify_ab_guitar.wav"
+
+    # 1. Audio prep (separation + beat/key/structure)
+    prep_cmd = [py, str(SCRIPT_DIR / "audio_prep.py"), "analyze", str(audio_path), "--beats-per-bar", str(args.beats_per_bar), "-o", str(prep_json)]
+    if args.bpm:
+        prep_cmd += ["--bpm", str(args.bpm)]
+    run_step(prep_cmd, "1/5 Audio Prep (Demucs Cache + Beat Grid + Key + Structure)")
+
+    prep = json.loads(prep_json.read_text(encoding="utf-8"))
+    stems = prep.get("stems", {})
+    guitar_wav = stems.get("guitar", str(audio_path))
+    other_wav = stems.get("other")
+    bass_wav = stems.get("bass")
+    exact_bpm = float(prep["beat_grid"]["bpm"])
+    offset_sec = float(prep["beat_grid"]["first_downbeat_sec"])
+
+    # 2. Transcribe Guitar
+    tr_cmd = [
+        py, str(SCRIPT_DIR / "transcribe_notes.py"), str(guitar_wav),
+        "-o", str(draft_json),
+        "--prep-json", str(prep_json),
+        "--beats-per-bar", str(args.beats_per_bar),
+        "--grid", str(args.grid),
+        "--tuning", args.tuning,
+        "--capo", str(args.capo),
+        "--instrument", args.instrument,
+        "--title", audio_path.stem,
+        "--onset-th", str(args.onset_th),
+        "--frame-th", str(args.frame_th),
+        "--min-amp", str(args.min_amp),
+        "--max-poly", str(args.max_poly),
+        "--raw-events-out", str(out_dir / "raw_guitar_events.json"),
+    ]
+    if args.prefer_pos is not None:
+        tr_cmd += ["--prefer-pos", str(args.prefer_pos)]
+    if args.mix_other_gain > 0 and other_wav and Path(other_wav).exists():
+        tr_cmd += ["--mix-other", str(other_wav), "--mix-gain", str(args.mix_other_gain)]
+    if args.crepe:
+        tr_cmd += ["--crepe", "--crepe-out", str(out_dir / "lead_crepe.json")]
+    run_step(tr_cmd, "2/5 AI Transcription (Basic Pitch ONNX + Fretboard DP)")
+
+    # Optional Bass auto-draft
+    if args.bass and bass_wav and Path(bass_wav).exists():
+        bass_json = out_dir / "draft_bass.tab.json"
+        bass_cmd = [
+            py, str(SCRIPT_DIR / "transcribe_notes.py"), str(bass_wav),
+            "-o", str(bass_json),
+            "--prep-json", str(prep_json),
+            "--beats-per-bar", str(args.beats_per_bar),
+            "--grid", "8",
+            "--tuning", "bass_standard",
+            "--instrument", "electric_bass_finger",
+            "--track-name", "Bass (Auto Draft)",
+            "--max-poly", "1",
+            "--min-amp", "0.25",
+        ]
+        run_step(bass_cmd, "2b/5 Bass Auto-Draft")
+
+    # 3. Compile GP5
+    run_step(
+        [py, str(SCRIPT_DIR / "gp_tool.py"), "build", str(draft_json), "-o", str(draft_gp5)],
+        "3/5 Build & Validate GP5",
+    )
+
+    # 4. Verify against isolated guitar.wav + Stereo A/B WAV
+    run_step(
+        [
+            py, str(SCRIPT_DIR / "gp_tool.py"), "verify", str(draft_gp5),
+            "--ref", str(guitar_wav),
+            "--bar1-offset", str(offset_sec),
+            "--bpm", str(exact_bpm),
+            "--bars", args.verify_bars,
+            "--auto-align",
+            "--ab-out", str(ab_wav),
+        ],
+        "4/5 Audio Synthesis & Dual-Metric A/B Verification",
+    )
+
+    # 5. ASCII preview
+    run_step(
+        [py, str(SCRIPT_DIR / "gp_tool.py"), "ascii", str(draft_gp5), "--bars", args.ascii_bars],
+        "5/5 ASCII Tab Preview",
+    )
+
+    print(f"\n=== Draft Pipeline Complete ===")
+    print(f"  Workspace : {out_dir}")
+    print(f"  Prep JSON : {prep_json}")
+    print(f"  Draft JSON: {draft_json}")
+    print(f"  Draft GP5 : {draft_gp5}")
+    print(f"  Stereo A/B: {ab_wav}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

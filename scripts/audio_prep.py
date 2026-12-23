@@ -1,0 +1,974 @@
+#!/usr/bin/env python3
+"""
+Audio Preparation, Stem Separation, Beat/Downbeat Grid, Key/Chord Estimation,
+Exact-Octave Chord Probe & Slow-Down/Click Preview Tool for ai-guitar-tab.
+
+Automatically caches separated Demucs stems (htdemucs_6s) under .cache/stems/
+so stems are never computed twice.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+os.environ.setdefault("HF_HUB_VERBOSITY", "error")
+
+import librosa
+import numpy as np
+import soundfile as sf
+
+SKILL_DIR = Path(__file__).resolve().parent.parent
+
+
+def resolve_workspace_root(skill_dir: Path) -> Path:
+    env_ws = os.environ.get("AI_GUITAR_TAB_WORKSPACE")
+    if env_ws:
+        return Path(env_ws).resolve()
+    if skill_dir.parent.name == "skills" and skill_dir.parent.parent.name in {
+        ".agents", ".claude", ".cursor", ".codex", ".gemini"
+    }:
+        return skill_dir.parent.parent.parent
+    return Path.cwd().resolve()
+
+
+WORKSPACE_ROOT = resolve_workspace_root(SKILL_DIR)
+CACHE_BASE = Path(os.environ.get("AI_GUITAR_TAB_CACHE", str(WORKSPACE_ROOT / ".cache"))).resolve()
+CACHE_ROOT = CACHE_BASE / "stems"
+TAB_CACHE_ROOT = CACHE_BASE / "tabs"
+
+NOTE_NAMES = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"]
+
+# Krumhansl-Schmuckler key profiles
+MAJOR_PROFILE = np.array([6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88], dtype=np.float64)
+MINOR_PROFILE = np.array([6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17], dtype=np.float64)
+
+
+def ensure_ffmpeg() -> tuple[str, str]:
+    try:
+        import static_ffmpeg
+        static_ffmpeg.add_paths()
+    except Exception:
+        pass
+    import shutil
+    ffmpeg = shutil.which("ffmpeg")
+    ffprobe = shutil.which("ffprobe")
+    if not ffmpeg or not ffprobe:
+        raise RuntimeError("ffmpeg/ffprobe not found. Install system ffmpeg or `pip install static-ffmpeg`.")
+    return ffmpeg, ffprobe
+
+
+def parse_timestamp(ts: str | None) -> float | None:
+    if ts is None or not str(ts).strip():
+        return None
+    s = str(ts).strip()
+    if ":" not in s:
+        return float(s)
+    parts = [float(p) for p in s.split(":")]
+    if len(parts) == 2:
+        return parts[0] * 60.0 + parts[1]
+    if len(parts) == 3:
+        return parts[0] * 3600.0 + parts[1] * 60.0 + parts[2]
+    raise ValueError(f"Unsupported timestamp: {ts}")
+
+
+def fmt_mmss(sec: float) -> str:
+    m = int(max(0.0, sec) // 60)
+    s = max(0.0, sec) % 60
+    return f"{m}:{s:05.2f}" if s < 10 else f"{m}:{s:05.2f}"
+
+
+def safe_slug(text: str) -> str:
+    slug = re.sub(r"[^\w\u4e00-\u9fff-]+", "_", text).strip("_")
+    return slug[:48] or "audio"
+
+
+def load_mono(path: Path, sr: int = 22050, start: float | None = None, end: float | None = None) -> tuple[np.ndarray, int]:
+    """Robustly load mono float32 audio (falls back to ffmpeg for flac/mp3/mp4 if needed)."""
+    try:
+        info = sf.info(str(path))
+        file_sr = info.samplerate
+        s0 = int((start or 0.0) * file_sr)
+        s1 = int(end * file_sr) if end is not None else None
+        data, file_sr = sf.read(str(path), start=s0, stop=s1, dtype="float32", always_2d=True)
+        mono = np.mean(data, axis=1)
+        if file_sr != sr:
+            mono = librosa.resample(mono, orig_sr=file_sr, target_sr=sr)
+        return mono.astype(np.float32), sr
+    except Exception:
+        ffmpeg, _ = ensure_ffmpeg()
+        with tempfile.TemporaryDirectory(prefix="gtab_load_") as tmp:
+            wav = Path(tmp) / "tmp.wav"
+            cmd = [ffmpeg, "-y", "-v", "error"]
+            if start is not None:
+                cmd += ["-ss", f"{start:.3f}"]
+            cmd += ["-i", str(path)]
+            if end is not None:
+                cmd += ["-t", f"{max(0.1, end - (start or 0.0)):.3f}"]
+            cmd += ["-ar", str(sr), "-ac", "1", "-c:a", "pcm_f32le", str(wav)]
+            subprocess.check_call(cmd)
+            mono, file_sr = sf.read(str(wav), dtype="float32")
+            return mono.astype(np.float32), file_sr
+
+
+def find_or_separate_stems(
+    audio_path: Path,
+    stems: str = "all",
+    model: str = "htdemucs_6s",
+    device: str = "auto",
+    segment: float = 7.0,
+    shifts: int = 1,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Reuse existing stem cache under .cache/stems/ or run built-in Demucs (CUDA/MPS/CPU) separation."""
+    audio_path = audio_path.resolve()
+    st = audio_path.stat()
+    key = f"{audio_path}|{st.st_size}|{int(st.st_mtime)}|{model}|None|None"
+    fp = hashlib.sha1(key.encode("utf-8")).hexdigest()[:10]
+    cache_dir = CACHE_ROOT / f"{safe_slug(audio_path.stem)}_{fp}"
+    manifest_path = cache_dir / "manifest.json"
+
+    wanted = (
+        ["drums", "bass", "other", "vocals", "guitar", "piano"]
+        if stems == "all"
+        else [s.strip() for s in stems.split(",") if s.strip()]
+    )
+
+    if not force and manifest_path.exists():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        existing = manifest.get("stems", {})
+        if all(s in existing and Path(existing[s]).exists() for s in wanted):
+            manifest["cached"] = True
+            return manifest
+
+    try:
+        import torch
+        from demucs.apply import apply_model
+        from demucs.pretrained import get_model
+    except ImportError as exc:
+        raise RuntimeError(
+            "Demucs / PyTorch not installed. Install with `pip install demucs torch torchaudio`, "
+            "or pass `--no-separate` / `--stems-dir` if you already have isolated guitar audio."
+        ) from exc
+
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    t0 = time.time()
+    if device == "auto":
+        if torch.cuda.is_available():
+            device = "cuda"
+        elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+            device = "mps"
+        else:
+            device = "cpu"
+
+    print(f"[Demucs] Loading '{model}' on {device}...", file=sys.stderr)
+    demucs_model = get_model(model)
+    demucs_model.to(device)
+    demucs_model.eval()
+    sr = demucs_model.samplerate
+
+    ffmpeg, _ = ensure_ffmpeg()
+    with tempfile.TemporaryDirectory(prefix="gtab_demucs_") as tmp:
+        wav_path = Path(tmp) / "input.wav"
+        subprocess.check_call([
+            ffmpeg, "-y", "-v", "error",
+            "-i", str(audio_path),
+            "-ar", str(sr), "-ac", "2", "-c:a", "pcm_f32le", str(wav_path),
+        ])
+        audio_np, file_sr = sf.read(str(wav_path), dtype="float32", always_2d=True)
+        assert file_sr == sr
+
+    wav_tensor = torch.from_numpy(audio_np.T).unsqueeze(0).to(device)
+    ref = wav_tensor.mean(0)
+    wav_norm = (wav_tensor - ref.mean()) / (ref.std() + 1e-8)
+
+    print(f"[Demucs] Separating {audio_np.shape[0] / sr:.1f}s audio (segment={segment}s)...", file=sys.stderr)
+    with torch.no_grad():
+        sources = apply_model(
+            demucs_model,
+            wav_norm,
+            device=device,
+            shifts=shifts,
+            split=True,
+            overlap=0.25,
+            segment=segment,
+            progress=False,
+        )[0]
+    sources = sources * (ref.std() + 1e-8) + ref.mean()
+    sources_np = sources.detach().cpu().numpy()
+
+    saved_stems: dict[str, str] = {}
+    if manifest_path.exists() and not force:
+        prev = json.loads(manifest_path.read_text(encoding="utf-8")).get("stems", {})
+        for k_s, v_s in prev.items():
+            if Path(v_s).exists():
+                saved_stems[k_s] = v_s
+
+    for idx, stem_name in enumerate(demucs_model.sources):
+        if stems != "all" and stem_name not in wanted:
+            continue
+        stem_audio = sources_np[idx].T
+        peak = float(np.max(np.abs(stem_audio)))
+        if peak > 0.99:
+            stem_audio = stem_audio * (0.99 / peak)
+        stem_path = cache_dir / f"{stem_name}.wav"
+        sf.write(str(stem_path), stem_audio, sr, subtype="PCM_16")
+        saved_stems[stem_name] = str(stem_path)
+
+    manifest = {
+        "source_file": str(audio_path),
+        "model": model,
+        "device": device,
+        "gpu_name": torch.cuda.get_device_name(0) if device == "cuda" else None,
+        "duration_sec": round(audio_np.shape[0] / sr, 2),
+        "elapsed_sec": round(time.time() - t0, 2),
+        "cached": False,
+        "output_dir": str(cache_dir),
+        "stems": saved_stems,
+    }
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    return manifest
+
+
+def estimate_key(chroma_mean: np.ndarray) -> dict[str, Any]:
+    """Estimate musical key using Krumhansl-Schmuckler profiles."""
+    c = chroma_mean / (np.linalg.norm(chroma_mean) + 1e-9)
+    scores: list[tuple[float, str]] = []
+    for root in range(12):
+        maj = np.roll(MAJOR_PROFILE, root)
+        minp = np.roll(MINOR_PROFILE, root)
+        r_maj = float(np.corrcoef(c, maj)[0, 1])
+        r_min = float(np.corrcoef(c, minp)[0, 1])
+        scores.append((r_maj, f"{NOTE_NAMES[root]} Major"))
+        scores.append((r_min, f"{NOTE_NAMES[root]} Minor"))
+    scores.sort(key=lambda x: x[0], reverse=True)
+    return {
+        "best_key": scores[0][1],
+        "confidence": round(scores[0][0], 3),
+        "top_candidates": [{"key": k, "score": round(s, 3)} for s, k in scores[:4]],
+    }
+
+
+def build_chord_templates() -> tuple[list[str], np.ndarray]:
+    """Build 12-dim chroma templates for Major, Minor, and Power (5) chords."""
+    names: list[str] = []
+    mats: list[np.ndarray] = []
+    for root in range(12):
+        # Major triad
+        v = np.zeros(12, dtype=np.float64)
+        v[root] = 1.0
+        v[(root + 4) % 12] = 0.85
+        v[(root + 7) % 12] = 0.90
+        names.append(NOTE_NAMES[root])
+        mats.append(v / np.linalg.norm(v))
+        # Minor triad
+        v = np.zeros(12, dtype=np.float64)
+        v[root] = 1.0
+        v[(root + 3) % 12] = 0.85
+        v[(root + 7) % 12] = 0.90
+        names.append(f"{NOTE_NAMES[root]}m")
+        mats.append(v / np.linalg.norm(v))
+        # Power chord (root + 5th)
+        v = np.zeros(12, dtype=np.float64)
+        v[root] = 1.0
+        v[(root + 7) % 12] = 0.85
+        names.append(f"{NOTE_NAMES[root]}5")
+        mats.append(v / np.linalg.norm(v))
+    return names, np.vstack(mats)
+
+
+def estimate_beat_grid(
+    rhythm_mono: np.ndarray,
+    sr: int,
+    forced_bpm: float | None = None,
+    beats_per_bar: int = 4,
+    audio_start_ref: np.ndarray | None = None,
+) -> dict[str, Any]:
+    """Estimate BPM, candidate tempos, beat timestamps, and downbeat alignment."""
+    hop = 512
+    onset_env = librosa.onset.onset_strength(y=rhythm_mono, sr=sr, hop_length=hop)
+
+    # Identify active frames of rhythm source so silent drumless intros don't corrupt phase/jitter
+    rms_r = librosa.feature.rms(y=rhythm_mono, frame_length=2048, hop_length=hop)[0]
+    rms_db = 20.0 * np.log10(rms_r + 1e-10)
+    active_thresh = float(np.percentile(rms_db, 95)) - 22.0
+
+    # Tempogram peaks for alternative BPM inspection
+    tempogram = librosa.feature.tempogram(onset_envelope=onset_env, sr=sr, hop_length=hop)
+    ac_global = np.mean(tempogram, axis=1)
+    freqs = librosa.tempo_frequencies(len(ac_global), sr=sr, hop_length=hop)
+    valid = (freqs >= 55.0) & (freqs <= 210.0)
+    v_freqs = freqs[valid]
+    v_scores = ac_global[valid]
+    top_idx = np.argsort(v_scores)[::-1]
+    bpm_candidates: list[float] = []
+    for idx in top_idx:
+        cand = round(float(v_freqs[idx]), 1)
+        if all(abs(cand - prev) > 3.5 for prev in bpm_candidates):
+            bpm_candidates.append(cand)
+        if len(bpm_candidates) >= 4:
+            break
+
+    if forced_bpm is not None:
+        tempo_val, beat_frames = librosa.beat.beat_track(
+            onset_envelope=onset_env, sr=sr, hop_length=hop, start_bpm=forced_bpm, tightness=200
+        )
+        bpm = float(forced_bpm)
+    else:
+        tempo_val, beat_frames = librosa.beat.beat_track(
+            onset_envelope=onset_env, sr=sr, hop_length=hop, start_bpm=115.0
+        )
+        bpm = float(tempo_val[0]) if np.ndim(tempo_val) > 0 else float(tempo_val)
+
+    beat_times = librosa.frames_to_time(beat_frames, sr=sr, hop_length=hop)
+    # Filter beats inside active rhythm region for ultra-clean BPM & phase estimation
+    active_beat_mask = np.array([
+        rms_db[min(len(rms_db) - 1, f)] > active_thresh for f in beat_frames
+    ], dtype=bool) if len(beat_frames) else np.array([], dtype=bool)
+    active_beats = beat_times[active_beat_mask] if np.sum(active_beat_mask) >= 8 else beat_times
+    active_frames = beat_frames[active_beat_mask] if np.sum(active_beat_mask) >= 8 else beat_frames
+
+    if len(active_beats) < 4:
+        beat_dur = 60.0 / max(bpm, 60.0)
+        total_sec = len(rhythm_mono) / sr
+        active_beats = np.arange(0.0, total_sec, beat_dur)
+    else:
+        ibis = np.diff(active_beats)
+        med_ibi = float(np.median(ibis))
+        good_ibis = ibis[(ibis > med_ibi * 0.85) & (ibis < med_ibi * 1.15)]
+        if forced_bpm is None and len(good_ibis) >= 4:
+            # Eliminate hop-frame quantization via linear regression on contiguous beat runs!
+            # Assign integer beat indices across the active drum timeline relative to med_ibi
+            runs: list[list[float]] = [[float(active_beats[0])]]
+            for t_prev, t_cur in zip(active_beats[:-1], active_beats[1:]):
+                dt = float(t_cur - t_prev)
+                if 0.85 * med_ibi <= dt <= 1.15 * med_ibi:
+                    runs[-1].append(float(t_cur))
+                else:
+                    runs.append([float(t_cur)])
+            # Weighted slope from all contiguous runs of length >= 6 (or longest run)
+            long_runs = [r for r in runs if len(r) >= 6]
+            if not long_runs:
+                long_runs = [max(runs, key=len)]
+            slopes = []
+            weights = []
+            for run in long_runs:
+                if len(run) >= 4:
+                    xs = np.arange(len(run), dtype=np.float64)
+                    ys = np.array(run, dtype=np.float64)
+                    sl, ic = np.polyfit(xs, ys, 1)
+                    # Reject outlier beats > 45ms from line and re-fit
+                    res = np.abs(ys - (sl * xs + ic))
+                    inliers = res < 0.045
+                    if np.sum(inliers) >= 4:
+                        sl, _ = np.polyfit(xs[inliers], ys[inliers], 1)
+                    if 0.85 * med_ibi <= sl <= 1.15 * med_ibi:
+                        slopes.append(float(sl))
+                        weights.append(float(len(run)))
+            if slopes:
+                best_ibi = float(np.average(slopes, weights=weights))
+                bpm = round(60.0 / best_ibi, 2)
+            else:
+                bpm = round(60.0 / float(np.median(good_ibis)), 2)
+
+    # Estimate which beat phase (0..beats_per_bar-1) is Downbeat 1 using onset accent energy
+    beat_strengths = onset_env[np.clip(active_frames, 0, len(onset_env) - 1)] if len(active_frames) else np.ones(len(active_beats))
+    phase_scores = []
+    for phase in range(beats_per_bar):
+        idxs = np.arange(phase, len(beat_strengths), beats_per_bar)
+        score = float(np.mean(beat_strengths[idxs])) if len(idxs) else 0.0
+        phase_scores.append(score)
+    best_phase = int(np.argmax(phase_scores))
+
+    # Find first audible audio onset in full mix/guitar so Bar 1 aligns tightly to actual song start
+    ref_arr = audio_start_ref if audio_start_ref is not None else rhythm_mono
+    ref_rms = librosa.feature.rms(y=ref_arr, frame_length=1024, hop_length=256)[0]
+    ref_db = 20.0 * np.log10(ref_rms + 1e-10)
+    audible = np.where(ref_db > (float(np.percentile(ref_db, 95)) - 26.0))[0]
+    first_sound_sec = float(audible[0] * 256 / sr) if len(audible) else 0.0
+
+    # Build clean uniform grid anchored at the circular mean phase of active beats
+    beat_dur = 60.0 / bpm
+    bar_dur = beat_dur * beats_per_bar
+    downbeat_times_tracked = active_beats[best_phase::beats_per_bar]
+    if len(downbeat_times_tracked) >= 2:
+        angles = 2.0 * np.pi * (downbeat_times_tracked % bar_dur) / bar_dur
+        mean_angle = float(np.arctan2(np.mean(np.sin(angles)), np.mean(np.cos(angles))))
+        if mean_angle < 0:
+            mean_angle += 2.0 * np.pi
+        anchor_offset = (mean_angle / (2.0 * np.pi)) * bar_dur
+
+        # Align anchor_offset to the closest bar downbeat near first_sound_sec (avoid empty Bar 1!)
+        while anchor_offset - bar_dur >= max(0.0, first_sound_sec - 0.35 * beat_dur):
+            anchor_offset -= bar_dur
+        while anchor_offset + bar_dur <= first_sound_sec + 0.35 * beat_dur:
+            anchor_offset += bar_dur
+    else:
+        anchor_offset = float(active_beats[best_phase]) if len(active_beats) > best_phase else first_sound_sec
+
+    # Measure beat drift on active beats only
+    if len(active_beats) >= 8:
+        grid_diffs = np.mod(active_beats - anchor_offset + 0.5 * beat_dur, beat_dur) - 0.5 * beat_dur
+        tempo_jitter_ms = round(float(np.std(grid_diffs) * 1000.0), 1)
+    else:
+        tempo_jitter_ms = 0.0
+
+    return {
+        "bpm": round(bpm, 2),
+        "bpm_rounded": int(round(bpm)),
+        "half_bpm": round(bpm / 2.0, 2),
+        "double_bpm": round(bpm * 2.0, 2),
+        "candidate_bpms": bpm_candidates,
+        "beats_per_bar": beats_per_bar,
+        "first_downbeat_sec": round(anchor_offset, 4),
+        "first_sound_sec": round(first_sound_sec, 4),
+        "beat_dur_sec": round(beat_dur, 4),
+        "bar_dur_sec": round(beat_dur * beats_per_bar, 4),
+        "tempo_jitter_ms": tempo_jitter_ms,
+        "tempo_stability": "rock-steady" if tempo_jitter_ms < 25 else ("moderate" if tempo_jitter_ms < 55 else "drifting/rubato"),
+        "tracked_beat_count": int(len(beat_times)),
+    }
+
+
+def analyze_song(
+    audio_path: Path,
+    stems_dir: Path | None = None,
+    forced_bpm: float | None = None,
+    beats_per_bar: int = 4,
+    no_separate: bool = False,
+) -> dict[str, Any]:
+    audio_path = audio_path.resolve()
+    if not audio_path.exists():
+        raise FileNotFoundError(f"Audio not found: {audio_path}")
+
+    stems: dict[str, str] = {}
+    if stems_dir and (stems_dir / "manifest.json").exists():
+        manifest = json.loads((stems_dir / "manifest.json").read_text(encoding="utf-8"))
+        stems = manifest.get("stems", {})
+    elif not no_separate:
+        # First check if cached guitar/other/bass already exists; if drums missing we can still check if cache exists
+        manifest = find_or_separate_stems(audio_path, stems="guitar,other,bass,drums")
+        stems = manifest.get("stems", {})
+
+    sr = 22050
+    mix_mono, _ = load_mono(audio_path, sr=sr)
+    total_sec = len(mix_mono) / sr
+
+    guitar_path = Path(stems["guitar"]) if "guitar" in stems and Path(stems["guitar"]).exists() else audio_path
+    other_path = Path(stems["other"]) if "other" in stems and Path(stems["other"]).exists() else None
+    bass_path = Path(stems["bass"]) if "bass" in stems and Path(stems["bass"]).exists() else None
+    drums_path = Path(stems["drums"]) if "drums" in stems and Path(stems["drums"]).exists() else None
+
+    guitar_mono, _ = load_mono(guitar_path, sr=sr)
+    other_mono = load_mono(other_path, sr=sr)[0] if other_path else None
+    bass_mono = load_mono(bass_path, sr=sr)[0] if bass_path else None
+    drums_mono = load_mono(drums_path, sr=sr)[0] if drums_path else None
+
+    # Prefer pure drums stem when drums are active (>=10s audible) to avoid rubato/bleed bias from drumless intros
+    use_pure_drums = False
+    if drums_mono is not None:
+        d_rms = librosa.feature.rms(y=drums_mono, frame_length=2048, hop_length=512)[0]
+        d_active_sec = float(np.sum(20.0 * np.log10(d_rms + 1e-10) > -45.0) * 512 / sr)
+        use_pure_drums = d_active_sec >= 10.0
+
+    rhythm_src = drums_mono[: len(mix_mono)] if (use_pure_drums and drums_mono is not None) else (
+        (0.7 * drums_mono[: len(mix_mono)] + 0.3 * mix_mono[: len(drums_mono)]) if drums_mono is not None else mix_mono
+    )
+    grid = estimate_beat_grid(rhythm_src, sr=sr, forced_bpm=forced_bpm, beats_per_bar=beats_per_bar, audio_start_ref=guitar_mono)
+
+    # Also locate exact guitar first onset for tight bar-1 alignment reference
+    g_rms_arr = librosa.feature.rms(y=guitar_mono, frame_length=1024, hop_length=256)[0]
+    g_db_arr = 20.0 * np.log10(g_rms_arr + 1e-10)
+    g_aud = np.where(g_db_arr > (float(np.percentile(g_db_arr, 95)) - 26.0))[0]
+    grid["guitar_start_sec"] = round(float(g_aud[0] * 256 / sr), 4) if len(g_aud) else 0.0
+    grid["bpm_source"] = "drums_active_linear_fit" if use_pure_drums else "mix_linear_fit"
+
+    # Harmonic chroma from guitar + bass
+    chroma_g = librosa.feature.chroma_cqt(y=guitar_mono, sr=sr, hop_length=512)
+    if bass_mono is not None:
+        chroma_b = librosa.feature.chroma_cqt(y=bass_mono[: len(guitar_mono)], sr=sr, hop_length=512)
+        min_f = min(chroma_g.shape[1], chroma_b.shape[1])
+        chroma_hb = 0.65 * chroma_g[:, :min_f] + 0.35 * chroma_b[:, :min_f]
+    else:
+        chroma_hb = chroma_g
+
+    key_info = estimate_key(np.mean(chroma_hb, axis=1))
+
+    # Detect lowest significant guitar pitch (tuning check!)
+    cqt_mag = np.abs(librosa.cqt(y=guitar_mono, sr=sr, hop_length=1024, fmin=librosa.note_to_hz("C2"), n_bins=48, bins_per_octave=12))
+    bin_energy = np.percentile(cqt_mag, 92, axis=1)
+    max_e = float(np.max(bin_energy) + 1e-9)
+    active_bins = np.where(bin_energy > max_e * 0.25)[0]
+    lowest_midi = int(36 + active_bins[0]) if len(active_bins) else 40
+    tuning_hint = "standard (E2=40)"
+    if lowest_midi == 39:
+        tuning_hint = "Possible Eb Standard (lowest ~Eb2)"
+    elif lowest_midi == 38:
+        tuning_hint = "Possible Drop D or D Standard (lowest ~D2)"
+    elif lowest_midi < 38:
+        tuning_hint = f"Possible Downtuned (lowest MIDI {lowest_midi}, {librosa.midi_to_note(lowest_midi)})"
+
+    # Per-bar analysis: chords, RMS of guitar/other/bass/drums, and 4-bar phrase clustering
+    chord_names, chord_mat = build_chord_templates()
+    bar_dur = grid["bar_dur_sec"]
+    t0 = grid["first_downbeat_sec"]
+    n_bars = int(max(1, np.floor((total_sec - t0) / bar_dur)))
+    fps = sr / 512.0
+
+    bars_summary: list[dict[str, Any]] = []
+    bar_vectors: list[np.ndarray] = []
+
+    def rms_db(arr: np.ndarray | None, a: float, b: float) -> float | None:
+        if arr is None:
+            return None
+        i0, i1 = max(0, int(a * sr)), min(len(arr), int(b * sr))
+        if i1 <= i0:
+            return -80.0
+        val = float(np.sqrt(np.mean(arr[i0:i1] ** 2)) + 1e-10)
+        return round(20.0 * np.log10(val), 1)
+
+    for bar_idx in range(n_bars):
+        b_start = t0 + bar_idx * bar_dur
+        b_end = min(total_sec, b_start + bar_dur)
+        f0, f1 = int(b_start * fps), max(int(b_start * fps) + 1, int(b_end * fps))
+        f1 = min(f1, chroma_hb.shape[1])
+        c_bar = np.mean(chroma_hb[:, f0:f1], axis=1) if f1 > f0 else np.zeros(12)
+        c_norm = c_bar / (np.linalg.norm(c_bar) + 1e-9)
+        sims = chord_mat @ c_norm
+        best_c = int(np.argmax(sims))
+        g_rms = rms_db(guitar_mono, b_start, b_end) or -80.0
+        o_rms = rms_db(other_mono, b_start, b_end)
+        b_rms = rms_db(bass_mono, b_start, b_end)
+        d_rms = rms_db(drums_mono, b_start, b_end)
+        chord_label = chord_names[best_c] if g_rms > -42.0 else "N.C."
+        bar_vectors.append(c_norm if g_rms > -42.0 else np.zeros(12))
+        bars_summary.append({
+            "bar": bar_idx + 1,
+            "start_sec": round(b_start, 2),
+            "end_sec": round(b_end, 2),
+            "chord": chord_label,
+            "chord_conf": round(float(sims[best_c]), 2),
+            "guitar_db": g_rms,
+            "other_db": o_rms,
+            "bass_db": b_rms,
+            "drums_db": d_rms,
+        })
+
+    # Group into 4-bar phrases and cluster repeating phrases by cosine similarity
+    phrases: list[dict[str, Any]] = []
+    phrase_vecs: list[np.ndarray] = []
+    for p_start in range(0, n_bars, 4):
+        p_bars = bars_summary[p_start : p_start + 4]
+        vec = np.concatenate([bar_vectors[i] for i in range(p_start, min(n_bars, p_start + 4))])
+        if len(vec) < 48:
+            vec = np.pad(vec, (0, 48 - len(vec)))
+        norm = np.linalg.norm(vec)
+        vec = vec / norm if norm > 1e-6 else vec
+        phrase_vecs.append(vec)
+        avg_g = round(float(np.mean([b["guitar_db"] for b in p_bars])), 1)
+        avg_o = round(float(np.mean([b["other_db"] for b in p_bars])), 1) if p_bars[0]["other_db"] is not None else None
+        avg_d = round(float(np.mean([b["drums_db"] for b in p_bars])), 1) if p_bars[0]["drums_db"] is not None else None
+        phrases.append({
+            "bars": f"{p_bars[0]['bar']}-{p_bars[-1]['bar']}",
+            "time": f"{fmt_mmss(p_bars[0]['start_sec'])}-{fmt_mmss(p_bars[-1]['end_sec'])}",
+            "start_sec": p_bars[0]["start_sec"],
+            "end_sec": p_bars[-1]["end_sec"],
+            "chords": [b["chord"] for b in p_bars],
+            "guitar_db": avg_g,
+            "other_db": avg_o,
+            "drums_db": avg_d,
+            "label": "SILENT" if avg_g < -40.0 else "",
+        })
+
+    # Assign phrase pattern labels (A, B, C, ...) via greedy similarity clustering (>0.86)
+    prototypes: list[tuple[str, np.ndarray]] = []
+    alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    for p, vec in zip(phrases, phrase_vecs):
+        if p["label"] == "SILENT" or np.linalg.norm(vec) < 1e-6:
+            continue
+        matched = None
+        for lbl, proto in prototypes:
+            if float(np.dot(vec, proto)) >= 0.86:
+                matched = lbl
+                break
+        if matched is None:
+            lbl = alpha[len(prototypes)] if len(prototypes) < len(alpha) else f"P{len(prototypes)+1}"
+            prototypes.append((lbl, vec))
+            p["label"] = lbl
+        else:
+            p["label"] = matched
+
+    # Check if `other.wav` carries significant guitar-band energy
+    other_bleed_warning = False
+    if other_mono is not None:
+        g_all = float(np.sqrt(np.mean(guitar_mono**2)) + 1e-10)
+        o_all = float(np.sqrt(np.mean(other_mono**2)) + 1e-10)
+        if o_all > g_all * 0.55:
+            other_bleed_warning = True
+
+    return {
+        "source_file": str(audio_path),
+        "duration_sec": round(total_sec, 2),
+        "stems": stems,
+        "beat_grid": grid,
+        "key": key_info,
+        "lowest_guitar_midi": lowest_midi,
+        "lowest_guitar_note": librosa.midi_to_note(lowest_midi),
+        "tuning_hint": tuning_hint,
+        "other_bleed_warning": other_bleed_warning,
+        "phrases_4bar": phrases,
+        "bars": bars_summary,
+    }
+
+
+def print_prep_report(rep: dict[str, Any]) -> None:
+    g = rep["beat_grid"]
+    k = rep["key"]
+    print(f"=== Guitar Tab Prep Report: {Path(rep['source_file']).name} ({rep['duration_sec']}s) ===")
+    print(
+        f"[Beat Grid] BPM: {g['bpm']} (rounded: {g['bpm_rounded']}, half={g['half_bpm']}, double={g['double_bpm']}) | "
+        f"Candidates: {g['candidate_bpms']}"
+    )
+    print(
+        f"            First Downbeat: {g['first_downbeat_sec']}s (Guitar start: {g.get('guitar_start_sec', g.get('first_sound_sec', 0.0))}s) | "
+        f"Bar={g['bar_dur_sec']}s ({g['beats_per_bar']}/4) | "
+        f"Stability: {g['tempo_stability']} (jitter={g['tempo_jitter_ms']}ms, src={g.get('bpm_source', 'auto')})"
+    )
+    print(f"[Key & Tuning] Key: {k['best_key']} (r={k['confidence']}) | Top: {[c['key'] for c in k['top_candidates']]}")
+    print(f"               Lowest guitar note: {rep['lowest_guitar_note']} (MIDI {rep['lowest_guitar_midi']}) -> {rep['tuning_hint']}")
+    if rep["other_bleed_warning"]:
+        print("  [!] WARNING: other.wav has strong energy relative to guitar.wav — inspect/listen to other.wav for leaked lead/distorted guitar!")
+
+    print("\n[4-Bar Phrase Map & Repeating Structure]")
+    print(f"{'Grp':<4} | {'Bars':<7} | {'Time':<15} | {'Gtr dB':>6} | {'Oth dB':>6} | {'Drm dB':>6} | Chords (4 bars)")
+    print("-" * 82)
+    for p in rep["phrases_4bar"]:
+        o_str = f"{p['other_db']:>6.1f}" if p["other_db"] is not None else "   n/a"
+        d_str = f"{p['drums_db']:>6.1f}" if p["drums_db"] is not None else "   n/a"
+        ch = " | ".join(f"{c:<4}" for c in p["chords"])
+        print(f"{p['label']:<4} | {p['bars']:<7} | {p['time']:<15} | {p['guitar_db']:>6.1f} | {o_str} | {d_str} | {ch}")
+
+
+def cmd_listen(args: argparse.Namespace) -> int:
+    """Create a compact <=35s 22kHz WAV preview with optional pitch-preserving slowdown & click track."""
+    src = Path(args.audio)
+    start = parse_timestamp(args.start) or 0.0
+    end = parse_timestamp(args.end)
+    dur = args.duration if end is None else max(1.0, end - start)
+    # Cap raw source duration so even after slowdown output stays <= 35s (~3MB)
+    speed = float(args.speed)
+    if speed <= 0.25 or speed > 2.0:
+        raise ValueError("--speed must be in (0.25, 2.0]")
+    max_src_dur = 34.0 * speed
+    if dur > max_src_dur:
+        dur = max_src_dur
+
+    sr = 22050
+    y, _ = load_mono(src, sr=sr, start=start, end=start + dur)
+
+    # Optional blend with secondary stem (e.g. other.wav or bass.wav)
+    if args.mix_with:
+        y2, _ = load_mono(Path(args.mix_with), sr=sr, start=start, end=start + dur)
+        m = min(len(y), len(y2))
+        y = y[:m] + float(args.mix_gain) * y2[:m]
+
+    # Optional metronome click overlay (aligned to original timeline before time-stretch!)
+    if args.click_bpm:
+        bpm = float(args.click_bpm)
+        offset = float(args.click_offset or 0.0)
+        bpb = int(args.beats_per_bar)
+        beat_dur = 60.0 / bpm
+        # Find all beats in [start, start + dur]
+        first_k = int(np.ceil((start - offset) / beat_dur))
+        click_track = np.zeros_like(y)
+        # Generate short woodblock pings (1200Hz downbeat, 800Hz other beats)
+        click_len = int(0.025 * sr)
+        t_c = np.arange(click_len) / sr
+        env = np.exp(-t_c * 140.0)
+        hi_ping = (0.35 * np.sin(2 * np.pi * 1400 * t_c) * env).astype(np.float32)
+        lo_ping = (0.22 * np.sin(2 * np.pi * 900 * t_c) * env).astype(np.float32)
+        k = first_k
+        while True:
+            t_beat = offset + k * beat_dur
+            if t_beat >= start + dur:
+                break
+            idx = int((t_beat - start) * sr)
+            if 0 <= idx < len(click_track):
+                ping = hi_ping if (k % bpb == 0) else lo_ping
+                end_idx = min(len(click_track), idx + len(ping))
+                click_track[idx:end_idx] += ping[: end_idx - idx]
+            k += 1
+        y = y + click_track
+
+    if abs(speed - 1.0) > 1e-3:
+        y = librosa.effects.time_stretch(y, rate=speed)
+
+    peak = float(np.max(np.abs(y)) + 1e-9)
+    if peak > 0.95:
+        y = y * (0.95 / peak)
+
+    if args.out:
+        out_path = Path(args.out)
+    else:
+        spd_tag = f"_x{int(round(speed * 100))}" if abs(speed - 1.0) > 1e-3 else ""
+        clk_tag = "_click" if args.click_bpm else ""
+        out_path = TAB_CACHE_ROOT / "previews" / f"{safe_slug(src.stem)}_{int(start)}s_{int(start + dur)}s{spd_tag}{clk_tag}.wav"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    sf.write(str(out_path), y, sr, subtype="PCM_16")
+    size_mb = out_path.stat().st_size / (1024 * 1024)
+    print(json.dumps({
+        "preview_wav": str(out_path),
+        "source_start_sec": round(start, 2),
+        "source_duration_sec": round(dur, 2),
+        "speed": speed,
+        "output_duration_sec": round(len(y) / sr, 2),
+        "size_mb": round(size_mb, 2),
+    }, ensure_ascii=False))
+    return 0
+
+
+def _parse_bar_list(spec: str) -> list[int]:
+    bars: list[int] = []
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            a, b = part.split("-", 1)
+            bars.extend(range(int(a), int(b) + 1))
+        else:
+            bars.append(int(part))
+    return sorted(set(bars))
+
+
+def _harmonic_template_48(midis: list[int], fmin_midi: int = 40, n_bins: int = 48) -> np.ndarray:
+    """Build idealized guitar harmonic spectrum template (f0 + 2nd + 3rd + 4th harmonic) across 48 semitones."""
+    vec = np.zeros(n_bins, dtype=np.float64)
+    for m in midis:
+        for h_semi, w in [(0, 1.0), (12, 0.72), (19, 0.42), (24, 0.28)]:
+            idx = (m + h_semi) - fmin_midi
+            if 0 <= idx < n_bins:
+                vec[idx] += w
+    norm = np.linalg.norm(vec)
+    return vec / norm if norm > 1e-9 else vec
+
+
+def _build_exact_octave_chord_bank(root_filter: str | None = None) -> list[tuple[str, list[int]]]:
+    """Generate exact-octave guitar voicing templates (low & high registers) for chord-probe."""
+    qualities: list[tuple[str, list[int]]] = [
+        ("5", [0, 7, 12]),
+        ("sus4", [0, 5, 7, 12]),
+        ("sus2", [0, 2, 7, 12]),
+        ("add9", [0, 7, 14]),
+        ("maj", [0, 4, 7, 12]),
+        ("min", [0, 3, 7, 12]),
+        ("7", [0, 4, 7, 10]),
+        ("m7", [0, 3, 7, 10]),
+        ("maj7", [0, 4, 7, 11]),
+        ("6", [0, 7, 9, 12]),
+        ("m11", [0, 3, 7, 10, 17]),
+        ("7sus4", [0, 5, 7, 10]),
+    ]
+    roots_allowed: set[int] | None = None
+    if root_filter:
+        roots_allowed = set()
+        for tok in root_filter.split(","):
+            tok = tok.strip().replace("♯", "#").replace("♭", "b")
+            # Normalize enharmonics
+            enh = {"Db": "C#", "D#": "Eb", "Gb": "F#", "G#": "Ab", "A#": "Bb"}
+            tok = enh.get(tok, tok)
+            if tok in NOTE_NAMES:
+                roots_allowed.add(NOTE_NAMES.index(tok))
+
+    bank: list[tuple[str, list[int]]] = []
+    for r_pc in range(12):
+        if roots_allowed is not None and r_pc not in roots_allowed:
+            continue
+        r_name = NOTE_NAMES[r_pc]
+        # Low guitar root in E2(40)..Eb3(51)
+        low_root = 40 + ((r_pc - 4) % 12)
+        high_root = low_root + 12
+        for q_name, ivs in qualities:
+            bank.append((f"{r_name}{q_name} (low, root={librosa.midi_to_note(low_root)})", [low_root + iv for iv in ivs]))
+            bank.append((f"{r_name}{q_name} (high, root={librosa.midi_to_note(high_root)})", [high_root + iv for iv in ivs]))
+    return bank
+
+
+def cmd_chord_probe(args: argparse.Namespace) -> int:
+    """Average 48-bin exact-octave CQT across repeating bar(s) to disambiguate chord quality & octave."""
+    src = Path(args.audio)
+    sr = 22050
+    y, _ = load_mono(src, sr=sr)
+    bpm = float(args.bpm)
+    bpb = int(args.beats_per_bar)
+    beat_dur = 60.0 / bpm
+    bar_dur = beat_dur * bpb
+    t0 = float(args.bar1_offset)
+    bars = _parse_bar_list(args.bars)
+    if not bars:
+        raise ValueError("Provide at least one bar via --bars (e.g. '3,7,11,15' or '17')")
+
+    b_from, b_to = 0.0, float(bpb)
+    if args.beat_range:
+        parts = args.beat_range.split("-")
+        b_from, b_to = float(parts[0]), float(parts[1])
+
+    hop = 256
+    C = np.abs(librosa.cqt(y=y, sr=sr, hop_length=hop, fmin=librosa.note_to_hz("E2"), n_bins=48, bins_per_octave=12))
+    note_names_48 = [librosa.midi_to_note(40 + i) for i in range(48)]
+
+    bar_vecs = []
+    for b in bars:
+        s_sec = t0 + (b - 1) * bar_dur + b_from * beat_dur
+        e_sec = t0 + (b - 1) * bar_dur + b_to * beat_dur
+        f0 = max(0, int(librosa.time_to_frames(s_sec, sr=sr, hop_length=hop)))
+        f1 = min(C.shape[1], max(f0 + 1, int(librosa.time_to_frames(e_sec, sr=sr, hop_length=hop))))
+        if f0 < C.shape[1]:
+            bar_vecs.append(np.mean(C[:, f0:f1], axis=1))
+    if not bar_vecs:
+        raise ValueError("Selected bars are out of audio bounds; check --bar1-offset and --bpm.")
+
+    avg_spec = np.mean(bar_vecs, axis=0)
+    avg_norm = avg_spec / (np.linalg.norm(avg_spec) + 1e-9)
+
+    # Top individual MIDI pitches present
+    top_idx = np.argsort(avg_spec)[::-1][:10]
+    top_pitches = [
+        {"note": note_names_48[i], "midi": int(40 + i), "amp": round(float(avg_spec[i]), 2)}
+        for i in top_idx if avg_spec[i] >= float(np.max(avg_spec)) * 0.25
+    ]
+
+    bank = _build_exact_octave_chord_bank(root_filter=args.roots)
+    # Optional custom voicing candidates: e.g. "Asus4_custom:45,50,52,57;Gadd9_hi:55,62,69"
+    if args.custom:
+        for item in args.custom.split(";"):
+            item = item.strip()
+            if ":" in item:
+                lbl, mstr = item.split(":", 1)
+                ms = [int(x.strip()) for x in mstr.split(",") if x.strip()]
+                bank.append((f"[custom] {lbl.strip()}", ms))
+
+    scored = []
+    for lbl, ms in bank:
+        tmpl = _harmonic_template_48(ms)
+        sim = float(np.dot(avg_norm, tmpl)) * 100.0
+        scored.append({"chord": lbl, "midis": ms, "notes": [librosa.midi_to_note(m) for m in ms], "score_pct": round(sim, 1)})
+    scored.sort(key=lambda x: x["score_pct"], reverse=True)
+    top_k = scored[: int(args.top)]
+
+    result = {
+        "audio": str(src),
+        "bars": bars,
+        "beat_range": f"{b_from}-{b_to}",
+        "bpm": bpm,
+        "bar1_offset_sec": t0,
+        "top_pitches": top_pitches,
+        "top_chords": top_k,
+    }
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        print(f"=== Exact-Octave Chord Probe: {src.name} | Bars {bars} (beats {b_from}-{b_to} @ {bpm} BPM) ===")
+        p_str = "  ".join(f"{p['note']}({p['midi']}):{p['amp']}" for p in top_pitches[:8])
+        print(f"  Strongest Pitches : {p_str}")
+        print("  Top Exact-Octave Voicing Matches:")
+        for r in top_k:
+            print(f"    {r['score_pct']:>5.1f}% | {r['chord']:<30s} | {r['notes']}")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Audio prep, stem separation, beat/key/chord analysis, chord-probe & slow-down preview for ai-guitar-tab")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_sep = sub.add_parser("separate", help="Isolate guitar/bass/drums/other stems via Demucs (htdemucs_6s) with disk cache")
+    p_sep.add_argument("audio", help="Path to source song (.flac, .mp3, .wav, .mp4)")
+    p_sep.add_argument("--model", default="htdemucs_6s", help="Demucs model (default: htdemucs_6s)")
+    p_sep.add_argument("--stems", default="all", help="Comma-separated stems to save or 'all'")
+    p_sep.add_argument("--device", default="auto", choices=["auto", "cuda", "mps", "cpu"])
+    p_sep.add_argument("--segment", type=float, default=7.0, help="Chunk segment length in seconds (safe for 6GB VRAM)")
+    p_sep.add_argument("--no-cache", action="store_true", help="Force re-separation ignoring cache")
+
+    p_ana = sub.add_parser("analyze", help="Separate (cached) and analyze BPM, beat grid, key, chords & structure")
+    p_ana.add_argument("audio", help="Path to source song (.flac, .mp3, .wav)")
+    p_ana.add_argument("--stems-dir", help="Optional existing Demucs stems cache directory")
+    p_ana.add_argument("--bpm", type=float, help="Override BPM instead of auto-detecting")
+    p_ana.add_argument("--beats-per-bar", type=int, default=4, help="Time signature numerator (default: 4)")
+    p_ana.add_argument("--no-separate", action="store_true", help="Analyze input audio directly without Demucs")
+    p_ana.add_argument("-o", "--out", help="Save full JSON report to this path")
+    p_ana.add_argument("--json", action="store_true", help="Print JSON instead of text report")
+
+    p_lis = sub.add_parser("listen", help="Render compact <=35s WAV preview with optional slowdown & metronome click")
+    p_lis.add_argument("audio", help="Path to guitar.wav or song audio")
+    p_lis.add_argument("--start", default="0", help="Start timestamp (sec or mm:ss)")
+    p_lis.add_argument("--end", help="Optional end timestamp")
+    p_lis.add_argument("--duration", type=float, default=18.0, help="Clip duration in seconds (default: 18s)")
+    p_lis.add_argument("--speed", type=float, default=1.0, help="Pitch-preserving speed multiplier (e.g. 0.7 for slow-down)")
+    p_lis.add_argument("--click-bpm", type=float, help="Overlay metronome click at this BPM")
+    p_lis.add_argument("--click-offset", type=float, default=0.0, help="First downbeat timestamp in seconds")
+    p_lis.add_argument("--beats-per-bar", type=int, default=4)
+    p_lis.add_argument("--mix-with", help="Optional second stem to blend in (e.g. other.wav)")
+    p_lis.add_argument("--mix-gain", type=float, default=0.5)
+    p_lis.add_argument("-o", "--out")
+
+    p_prb = sub.add_parser("chord-probe", help="Exact-octave 48-bin harmonic template matching across repeating bars")
+    p_prb.add_argument("audio", help="Path to isolated guitar.wav")
+    p_prb.add_argument("--bpm", type=float, required=True, help="Exact BPM")
+    p_prb.add_argument("--bar1-offset", type=float, required=True, help="Timestamp (sec) of Bar 1 downbeat")
+    p_prb.add_argument("--bars", required=True, help="Bar numbers/ranges to average, e.g. '3,7,11,15' or '17'")
+    p_prb.add_argument("--beats-per-bar", type=int, default=4)
+    p_prb.add_argument("--beat-range", help="Sub-bar beat range (0-indexed), e.g. '0-3.5' or '1-2.5'")
+    p_prb.add_argument("--roots", help="Optional comma-separated root filter, e.g. 'A,D,G'")
+    p_prb.add_argument("--custom", help="Optional custom MIDI voicings 'Name:m1,m2,m3;Name2:...'")
+    p_prb.add_argument("--top", type=int, default=10, help="Number of top candidates to print (default: 10)")
+    p_prb.add_argument("--json", action="store_true")
+
+    args = parser.parse_args()
+    if args.cmd == "separate":
+        manifest = find_or_separate_stems(
+            Path(args.audio),
+            stems=args.stems,
+            model=args.model,
+            device=args.device,
+            segment=args.segment,
+            force=args.no_cache,
+        )
+        print(json.dumps(manifest, ensure_ascii=False, indent=2))
+        return 0
+    if args.cmd == "listen":
+        return cmd_listen(args)
+    if args.cmd == "chord-probe":
+        return cmd_chord_probe(args)
+
+    rep = analyze_song(
+        Path(args.audio),
+        stems_dir=Path(args.stems_dir) if args.stems_dir else None,
+        forced_bpm=args.bpm,
+        beats_per_bar=args.beats_per_bar,
+        no_separate=args.no_separate,
+    )
+    if args.out:
+        out_p = Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(rep, ensure_ascii=False, indent=2), encoding="utf-8")
+    if args.json:
+        print(json.dumps(rep, ensure_ascii=False, indent=2))
+    else:
+        print_prep_report(rep)
+        if args.out:
+            print(f"\nSaved prep JSON: {args.out}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

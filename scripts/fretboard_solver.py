@@ -1,0 +1,492 @@
+#!/usr/bin/env python3
+"""
+Playability-Aware Guitar Fretboard Fingering Optimizer (Viterbi Dynamic Programming).
+
+Given a sequence of pitch events (single notes or chords) and a guitar/bass tuning + capo,
+solves for the most ergonomic string/fret assignment by minimizing:
+  - Hand position shifts along the neck (weighted by time gap)
+  - Finger stretches beyond 4 frets
+  - Awkward string skips within chords
+  - Unnecessary high frets (or deviations from an optional target neck position)
+"""
+
+from __future__ import annotations
+
+import argparse
+import itertools
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+REF_DIR = Path(__file__).resolve().parent.parent / "references"
+TUNING_DATA = json.loads((REF_DIR / "tunings_and_chords.json").read_text(encoding="utf-8"))
+
+
+def resolve_tuning(tuning: str | list[int], capo: int = 0) -> list[int]:
+    """Return list of open-string MIDI pitches from string 1 (highest) to string N (lowest),
+    shifted upward by capo."""
+    if isinstance(tuning, list):
+        base = [int(x) for x in tuning]
+    else:
+        key = tuning.strip().lower().replace(" ", "_").replace("-", "_")
+        if key not in TUNING_DATA["tunings"]:
+            raise ValueError(f"Unknown tuning '{tuning}'. Available: {list(TUNING_DATA['tunings'].keys())}")
+        base = list(TUNING_DATA["tunings"][key]["strings_high_to_low"])
+    return [p + int(capo) for p in base]
+
+
+def pitch_to_positions(pitch: int, open_pitches: list[int], min_fret: int = 0, max_fret: int = 22) -> list[tuple[int, int]]:
+    """Return list of (string_1based, fret) pairs that produce `pitch`."""
+    out: list[tuple[int, int]] = []
+    for idx, open_p in enumerate(open_pitches):
+        fret = pitch - open_p
+        if min_fret <= fret <= max_fret:
+            out.append((idx + 1, fret))
+    return out
+
+
+def clamp_pitch_to_range(pitch: int, open_pitches: list[int], max_fret: int = 22) -> int:
+    """Fold out-of-range pitches by octaves so they fit on the instrument."""
+    lo = min(open_pitches)
+    hi = max(open_pitches) + max_fret
+    p = int(pitch)
+    while p < lo:
+        p += 12
+    while p > hi:
+        p -= 12
+    return p
+
+
+@dataclass(frozen=True)
+class Candidate:
+    # Sorted by string descending (low string to high string) or ascending (1..N)
+    notes: tuple[tuple[int, int], ...]  # tuple of (string_1based, fret)
+    hand_pos: float  # effective neck position (average of non-open frets, or 1.5 if all open)
+    span: int
+    unary_cost: float
+
+
+def enumerate_event_candidates(
+    pitches: list[int],
+    open_pitches: list[int],
+    min_fret: int = 0,
+    max_fret: int = 20,
+    max_span: int = 4,
+    prefer_pos: float | None = None,
+    prefer_open: bool = True,
+    max_candidates: int = 18,
+) -> list[Candidate]:
+    """Generate top playable string/fret assignments for a single beat's pitches."""
+    num_strings = len(open_pitches)
+    # Deduplicate and clamp pitches; cap to instrument string count (keep lowest bass + highest melody + inner)
+    uniq = sorted({clamp_pitch_to_range(p, open_pitches, max_fret=max_fret) for p in pitches})
+    if len(uniq) > num_strings:
+        # Keep lowest root + top notes
+        uniq = [uniq[0]] + uniq[-(num_strings - 1) :]
+
+    # If a pitch still has no valid position in [min_fret, max_fret], relax min_fret to 0
+    per_pitch_pos: list[list[tuple[int, int]]] = []
+    for p in uniq:
+        pos = pitch_to_positions(p, open_pitches, min_fret=min_fret, max_fret=max_fret)
+        if not pos:
+            pos = pitch_to_positions(p, open_pitches, min_fret=0, max_fret=24)
+        if pos:
+            per_pitch_pos.append(pos)
+
+    if not per_pitch_pos:
+        return []
+
+    def build_candidates(span_limit: int) -> list[Candidate]:
+        cands: list[Candidate] = []
+        # Prevent combinatorial explosion when >4 notes: prune per-pitch options to max 4 closest to prefer_pos/low frets
+        pruned_lists = []
+        for pos_list in per_pitch_pos:
+            if len(per_pitch_pos) >= 4 and len(pos_list) > 4:
+                target = prefer_pos if prefer_pos is not None else 3.0
+                pos_list = sorted(pos_list, key=lambda sf: abs(sf[1] - target))[:4]
+            pruned_lists.append(pos_list)
+
+        for combo in itertools.product(*pruned_lists):
+            strings = [sf[0] for sf in combo]
+            if len(set(strings)) != len(strings):
+                continue  # two notes cannot share one string
+
+            frets = [sf[1] for sf in combo]
+            fretted = [f for f in frets if f > 0]
+            span = (max(fretted) - min(fretted)) if len(fretted) >= 2 else 0
+            if span > span_limit:
+                continue
+
+            hand_pos = float(sum(fretted)) / len(fretted) if fretted else 1.5
+            min_f = min(fretted) if fretted else 0
+
+            cost = 0.0
+            # 1. Stretch penalty (higher penalty at low frets where frets are physically wider)
+            if span > 0:
+                stretch_weight = 1.6 if min_f <= 4 else 1.1
+                cost += (span ** 1.45) * stretch_weight
+                if span == 4 and min_f <= 3:
+                    cost += 2.5
+
+            # 2. Neck height / target position preference
+            if prefer_pos is not None:
+                cost += abs(hand_pos - prefer_pos) * 0.75
+            else:
+                # Mild preference for practical rhythm/lead zone (frets 0-12)
+                if hand_pos > 12:
+                    cost += (hand_pos - 12) * 0.9
+                else:
+                    cost += hand_pos * 0.18
+
+            # 3. Open string bonus (when playing in open position)
+            num_open = sum(1 for f in frets if f == 0)
+            if prefer_open and hand_pos <= 5.0:
+                cost -= num_open * 0.65
+            elif num_open > 0 and hand_pos > 7.5:
+                # Mixing open strings with high frets is unusual unless intentional drone
+                cost += num_open * 0.8
+
+            # 4. Chord ergonomics: string adjacency & natural voicing order
+            if len(combo) >= 2:
+                sorted_by_str = sorted(combo, key=lambda sf: sf[0])  # string 1..6
+                str_nums = [sf[0] for sf in sorted_by_str]
+                str_span = max(str_nums) - min(str_nums) + 1
+                skipped = str_span - len(str_nums)
+                # Skipping 1 string for an octave/dyad is okay; skipping multiple is awkward
+                if len(combo) == 2 and skipped == 1:
+                    cost += 0.45
+                else:
+                    cost += skipped * 1.4
+
+                # Power chord (root + 5th, or root + 5th + oct) standard shape bonus
+                if len(combo) in (2, 3) and skipped == 0:
+                    # Check if fret increases by +2 on next higher string (e.g. 6-5, 5-7)
+                    f_by_low = [sf[1] for sf in reversed(sorted_by_str)]
+                    if len(f_by_low) >= 2 and (f_by_low[1] - f_by_low[0]) == 2:
+                        cost -= 1.2
+
+                # Natural pitch-string monotonicity (higher pitch on thinner string)
+                pitches_by_str = [open_pitches[s - 1] + f for s, f in sorted_by_str]
+                for i in range(len(pitches_by_str) - 1):
+                    if pitches_by_str[i] < pitches_by_str[i + 1]:
+                        cost += 2.2  # inverted voicing across strings
+
+            notes_sorted = tuple(sorted(combo, key=lambda sf: sf[0], reverse=True))
+            cands.append(Candidate(notes=notes_sorted, hand_pos=hand_pos, span=span, unary_cost=cost))
+
+        cands.sort(key=lambda c: c.unary_cost)
+        return cands[:max_candidates]
+
+    cands = build_candidates(max_span)
+    if not cands:
+        cands = build_candidates(max_span + 2)
+    if not cands:
+        cands = build_candidates(24)
+    if not cands and len(uniq) > 2:
+        # Fallback: drop middle notes to outer dyad
+        return enumerate_event_candidates(
+            [uniq[0], uniq[-1]],
+            open_pitches,
+            min_fret=0,
+            max_fret=24,
+            max_span=6,
+            prefer_pos=prefer_pos,
+            prefer_open=prefer_open,
+            max_candidates=max_candidates,
+        )
+    if not cands and len(uniq) > 1:
+        # Final fallback: single root/melody note (strictly smaller -> terminates)
+        return enumerate_event_candidates(
+            [uniq[0]],
+            open_pitches,
+            min_fret=0,
+            max_fret=24,
+            max_span=6,
+            prefer_pos=prefer_pos,
+            prefer_open=prefer_open,
+            max_candidates=max_candidates,
+        )
+    return cands
+
+
+def transition_cost(
+    prev: Candidate,
+    curr: Candidate,
+    dt_beats: float,
+    prev_pitches: set[int],
+    curr_pitches: set[int],
+) -> float:
+    """Cost of moving hand from prev Candidate to curr Candidate over dt_beats."""
+    # Time factor: fast consecutive notes penalize big neck jumps heavily; rests allow cheap shifts
+    if dt_beats <= 0.26:
+        speed_mult = 1.65  # 16th note
+    elif dt_beats <= 0.55:
+        speed_mult = 1.25  # 8th note
+    elif dt_beats <= 1.1:
+        speed_mult = 0.85  # quarter note
+    elif dt_beats <= 2.5:
+        speed_mult = 0.45  # half note / short gap
+    else:
+        speed_mult = 0.18  # phrase break
+
+    cost = 0.0
+    pos_diff = abs(curr.hand_pos - prev.hand_pos)
+    if pos_diff > 0.1:
+        # Small shifts within 2 frets are easy; >4 frets is a full position jump
+        jump_penalty = pos_diff * 0.9 + (max(0.0, pos_diff - 3.5) ** 1.5) * 0.9
+        cost += jump_penalty * speed_mult
+
+    # String-crossing smoothness for single-note melodies
+    if len(prev.notes) == 1 and len(curr.notes) == 1:
+        ps, pf = prev.notes[0]
+        cs, cf = curr.notes[0]
+        s_diff = abs(cs - ps)
+        if prev_pitches == curr_pitches:
+            # Exact same repeated note: strongly keep same string & fret!
+            if (ps, pf) != (cs, cf):
+                cost += 4.5
+        else:
+            if s_diff == 0 and abs(cf - pf) <= 4:
+                cost -= 0.35  # smooth same-string legato / slide
+            elif s_diff == 1 and abs(cf - pf) <= 3:
+                cost -= 0.2  # clean adjacent-string box movement
+            elif s_diff >= 2:
+                cost += (s_diff - 1) * 1.1 * speed_mult
+    else:
+        # Chord/dyad continuity: reward keeping common tones on the exact same string/fret
+        prev_set = set(prev.notes)
+        curr_set = set(curr.notes)
+        shared_pitches = prev_pitches & curr_pitches
+        if shared_pitches:
+            kept_same_sf = len(prev_set & curr_set)
+            cost -= kept_same_sf * 0.6
+        # Penalize huge average string-group jump in tight rhythm
+        prev_avg_s = sum(s for s, _ in prev.notes) / len(prev.notes)
+        curr_avg_s = sum(s for s, _ in curr.notes) / len(curr.notes)
+        cost += abs(curr_avg_s - prev_avg_s) * 0.45 * speed_mult
+
+    return cost
+
+
+def solve_fingering(
+    events: list[dict[str, Any]],
+    tuning: str | list[int] = "standard",
+    capo: int = 0,
+    min_fret: int = 0,
+    max_fret: int = 20,
+    max_span: int = 4,
+    prefer_pos: float | None = None,
+    prefer_open: bool = True,
+) -> list[list[tuple[int, int]]]:
+    """
+    Solve optimal string/fret assignments for a sequence of pitch events.
+
+    Each item in `events` is a dict with:
+      - "pitches": list[int]  (MIDI pitches; empty list = rest)
+      - "beat_pos": float     (optional cumulative beat index for dt calculation)
+
+    Returns a list aligned with `events`, where each entry is a list of (string_1based, fret).
+    """
+    open_pitches = resolve_tuning(tuning, capo=capo)
+    if not events:
+        return []
+
+    non_empty_indices: list[int] = []
+    cand_lists: list[list[Candidate]] = []
+    pitch_sets: list[set[int]] = []
+    beat_positions: list[float] = []
+
+    for idx, ev in enumerate(events):
+        pitches = [int(p) for p in ev.get("pitches", []) if p is not None]
+        if not pitches:
+            continue
+        cands = enumerate_event_candidates(
+            pitches,
+            open_pitches,
+            min_fret=min_fret,
+            max_fret=max_fret,
+            max_span=max_span,
+            prefer_pos=prefer_pos,
+            prefer_open=prefer_open,
+        )
+        if not cands:
+            continue
+        non_empty_indices.append(idx)
+        cand_lists.append(cands)
+        pitch_sets.append({clamp_pitch_to_range(p, open_pitches, max_fret=max_fret) for p in pitches})
+        beat_positions.append(float(ev.get("beat_pos", idx * 0.5)))
+
+    result: list[list[tuple[int, int]]] = [[] for _ in events]
+    if not cand_lists:
+        return result
+
+    # Viterbi DP
+    n = len(cand_lists)
+    dp: list[list[float]] = [[c.unary_cost for c in cand_lists[0]]]
+    back: list[list[int]] = [[-1] * len(cand_lists[0])]
+
+    for t in range(1, n):
+        dt = max(0.125, beat_positions[t] - beat_positions[t - 1])
+        prev_cands = cand_lists[t - 1]
+        curr_cands = cand_lists[t]
+        prev_dp = dp[t - 1]
+        curr_dp: list[float] = []
+        curr_back: list[int] = []
+        for j, c_curr in enumerate(curr_cands):
+            best_val = float("inf")
+            best_i = 0
+            for i, c_prev in enumerate(prev_cands):
+                val = prev_dp[i] + transition_cost(
+                    c_prev, c_curr, dt, pitch_sets[t - 1], pitch_sets[t]
+                )
+                if val < best_val:
+                    best_val = val
+                    best_i = i
+            curr_dp.append(best_val + c_curr.unary_cost)
+            curr_back.append(best_i)
+        dp.append(curr_dp)
+        back.append(curr_back)
+
+    # Backtrack
+    best_last = min(range(len(dp[-1])), key=lambda i: dp[-1][i])
+    chosen_idx = [0] * n
+    chosen_idx[-1] = best_last
+    for t in range(n - 1, 0, -1):
+        chosen_idx[t - 1] = back[t][chosen_idx[t]]
+
+    for t, orig_idx in enumerate(non_empty_indices):
+        result[orig_idx] = list(cand_lists[t][chosen_idx[t]].notes)
+
+    return result
+
+
+def revoice_tab_json(
+    score: dict[str, Any],
+    track_index: int = 0,
+    tuning: str | None = None,
+    capo: int | None = None,
+    prefer_pos: float | None = None,
+    prefer_open: bool = True,
+    max_fret: int = 20,
+) -> dict[str, Any]:
+    """Re-optimize string/fret fingerings on an existing tab.json track while preserving rhythms & flags."""
+    track = score["tracks"][track_index]
+    old_open = resolve_tuning(track.get("tuning", "standard"), capo=int(track.get("capo", 0)))
+    new_tuning = tuning or track.get("tuning", "standard")
+    new_capo = int(capo if capo is not None else track.get("capo", 0))
+    new_open = resolve_tuning(new_tuning, capo=new_capo)
+
+    # Duration to quarter-note beats helper
+    dur_map = {"1": 4.0, "2": 2.0, "4": 1.0, "8": 0.5, "16": 0.25, "32": 0.125}
+
+    def beat_len(d_str: str) -> float:
+        s = str(d_str).strip()
+        dot = s.endswith(".")
+        if dot:
+            s = s[:-1]
+        trip = s.endswith("t")
+        if trip:
+            s = s[:-1]
+        val = dur_map.get(s, 0.5)
+        if dot:
+            val *= 1.5
+        if trip:
+            val *= 2.0 / 3.0
+        return val
+
+    events: list[dict[str, Any]] = []
+    beat_refs: list[tuple[int, int, list[Any]]] = []  # (m_idx, b_idx, original_notes)
+    cur_beat = 0.0
+    for m_idx, m in enumerate(track.get("measures", [])):
+        for b_idx, b in enumerate(m.get("beats", [])):
+            raw_notes = b.get("n", b.get("notes", []))
+            pitches = []
+            for n in raw_notes:
+                if isinstance(n, list) and len(n) >= 2 and isinstance(n[1], int):
+                    s, f = int(n[0]), int(n[1])
+                    if 1 <= s <= len(old_open):
+                        pitches.append(old_open[s - 1] + f)
+                elif isinstance(n, dict) and isinstance(n.get("fret"), int):
+                    s, f = int(n["string"]), int(n["fret"])
+                    if 1 <= s <= len(old_open):
+                        pitches.append(old_open[s - 1] + f)
+            events.append({"pitches": pitches, "beat_pos": cur_beat})
+            beat_refs.append((m_idx, b_idx, raw_notes))
+            cur_beat += beat_len(b.get("d", b.get("duration", "8")))
+
+    solved = solve_fingering(
+        events,
+        tuning=new_tuning,
+        capo=new_capo,
+        prefer_pos=prefer_pos,
+        prefer_open=prefer_open,
+        max_fret=max_fret,
+    )
+
+    track["tuning"] = new_tuning
+    track["capo"] = new_capo
+    for (m_idx, b_idx, raw_notes), new_sf in zip(beat_refs, solved):
+        if not new_sf:
+            continue
+        # Match flags from old notes by pitch if possible
+        pitch_to_flags: dict[int, Any] = {}
+        for n in raw_notes:
+            if isinstance(n, list) and len(n) >= 3 and isinstance(n[1], int):
+                s, f = int(n[0]), int(n[1])
+                if 1 <= s <= len(old_open):
+                    pitch_to_flags[old_open[s - 1] + f] = n[2]
+        rebuilt = []
+        for s, f in new_sf:
+            p = new_open[s - 1] + f
+            flg = pitch_to_flags.get(p)
+            rebuilt.append([s, f, flg] if flg else [s, f])
+        b = track["measures"][m_idx]["beats"][b_idx]
+        if "n" in b:
+            b["n"] = rebuilt
+        else:
+            b["notes"] = rebuilt
+    return score
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Playability-aware guitar fretboard fingering optimizer (Viterbi DP)")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_revoice = sub.add_parser("revoice", help="Re-optimize string/fret assignments of an existing tab.json track")
+    p_revoice.add_argument("input_json", help="Input tab.json file")
+    p_revoice.add_argument("-o", "--out", required=True, help="Output tab.json file")
+    p_revoice.add_argument("--track", type=int, default=0, help="Track index (default: 0)")
+    p_revoice.add_argument("--tuning", help="Target tuning name (e.g. standard, drop_d, eb_standard)")
+    p_revoice.add_argument("--capo", type=int, help="Target capo fret")
+    p_revoice.add_argument("--prefer-pos", type=float, help="Target neck fret position bias (e.g. 5 or 7)")
+    p_revoice.add_argument("--no-open", action="store_true", help="Disable open-string preference")
+    p_revoice.add_argument("--max-fret", type=int, default=20)
+
+    p_tunings = sub.add_parser("list-tunings", help="List built-in tunings")
+
+    args = parser.parse_args()
+    if args.cmd == "list-tunings":
+        for k, v in TUNING_DATA["tunings"].items():
+            print(f"{k:<16} | {v['name']:<30} | {' '.join(v['labels_high_to_low'])}")
+        return 0
+
+    data = json.loads(Path(args.input_json).read_text(encoding="utf-8"))
+    out_data = revoice_tab_json(
+        data,
+        track_index=args.track,
+        tuning=args.tuning,
+        capo=args.capo,
+        prefer_pos=args.prefer_pos,
+        prefer_open=not args.no_open,
+        max_fret=args.max_fret,
+    )
+    out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(out_data, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"Revoiced track {args.track} -> {out_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

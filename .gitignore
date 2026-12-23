@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# Working audio & transcription caches
+.cache/
+*.wav
+*.flac
+*.mp3
+*.mp4
+*.ogg
+*.m4a
+
+# Local SoundFonts & generated outputs (keep examples/*.tab.json)
+soundfonts/
+*.sf2
+*.sf3
+output/
+tmp/
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

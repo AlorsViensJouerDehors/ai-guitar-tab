@@ -1,0 +1,19 @@
+# Core DSP, Guitar Pro (.gp5) compilation & fretboard solver
+numpy>=1.24.0
+scipy>=1.10.0
+soundfile>=0.12.1
+librosa>=0.10.1
+PyGuitarPro>=0.9.3
+static-ffmpeg>=2.5
+
+# Polyphonic guitar/bass pitch radar (ONNX backend, Python 3.10-3.12 compatible)
+basic-pitch>=0.3.0
+onnxruntime>=1.17.0
+
+# 6-stem source separation (htdemucs_6s isolates dedicated guitar & bass stems)
+torch>=2.1.0
+torchaudio>=2.1.0
+demucs>=4.0.1
+
+# Optional: high-precision monophonic solo / pitch-bend contour tracking (--crepe)
+torchcrepe>=0.0.22

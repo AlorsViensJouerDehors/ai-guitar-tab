@@ -1,0 +1,46 @@
+{
+  "title": "Midnight Chorus Drive (Demo Riff)",
+  "artist": "ai-guitar-tab",
+  "tempo": 132,
+  "time_signature": "4/4",
+  "key": "Bm",
+  "notes": "Copyright-free original post-punk demo riff showcasing patterns + arrangement, palm mutes, slides, and let-ring voicings.",
+  "tracks": [
+    {
+      "name": "Chorus Electric Guitar",
+      "instrument": "electric_clean",
+      "tuning": "standard",
+      "capo": 0,
+      "patterns": {
+        "main_riff": [
+          {
+            "beats": [
+              { "d": "8", "chord": "Bm", "n": [[5, 2], [4, 4]], "pm": true },
+              { "d": "8", "n": [[5, 2]], "pm": true },
+              { "d": "8", "n": [[4, 4], [3, 4]], "lr": true },
+              { "d": "8", "n": [[2, 3]], "lr": true },
+              { "d": "8", "n": [[5, 2]], "pm": true },
+              { "d": "8", "n": [[4, 4]], "pm": true },
+              { "d": "8", "n": [[3, 4, "s"]] },
+              { "d": "8", "n": [[3, 6, "v"]] }
+            ]
+          },
+          {
+            "beats": [
+              { "d": "8", "chord": "Gmaj7", "n": [[6, 3], [4, 4]], "pm": true },
+              { "d": "8", "n": [[6, 3]], "pm": true },
+              { "d": "8", "n": [[4, 4], [3, 4]], "lr": true },
+              { "d": "8", "n": [[2, 3]], "lr": true },
+              { "d": "8", "chord": "A6", "n": [[6, 5], [4, 4]], "pm": true },
+              { "d": "8", "n": [[6, 5]], "pm": true },
+              { "d": "4", "n": [[4, 4], [3, 6], [2, 5]], "lr": true }
+            ]
+          }
+        ]
+      },
+      "arrangement": [
+        { "section": "Intro Riff", "pattern": "main_riff", "repeat": 2 }
+      ]
+    }
+  ]
+}
