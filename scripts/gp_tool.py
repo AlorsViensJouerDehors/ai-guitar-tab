@@ -25,9 +25,29 @@ from pathlib import Path
 from typing import Any
 
 import guitarpro as gp
-import librosa
-import numpy as np
-import soundfile as sf
+
+# DSP stack (librosa/soundfile/numpy) is imported lazily so ascii/build/validate/inspect
+# work with only PyGuitarPro installed. render/verify call _require_dsp() first.
+librosa = None  # type: ignore
+sf = None  # type: ignore
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover
+    np = None  # type: ignore
+
+
+def _require_dsp():
+    global librosa, sf, np
+    if librosa is None:
+        import librosa as _librosa
+        librosa = _librosa
+    if sf is None:
+        import soundfile as _sf
+        sf = _sf
+    if np is None:
+        import numpy as _np
+        np = _np
+    return librosa, sf, np
 
 SKILL_DIR = Path(__file__).resolve().parent.parent
 
@@ -830,7 +850,7 @@ def parse_bar_range(rng: str | None, total_bars: int) -> tuple[int, int]:
     return k, k
 
 
-def render_ascii_tab(song: gp.Song, track_idx: int = 0, bar_start: int = 1, bar_end: int | None = None, bars_per_line: int = 4) -> str:
+def render_ascii_tab(song: gp.Song, track_idx: int = 0, bar_start: int = 1, bar_end: int | None = None, bars_per_line: int = 4, uncertain_bars: set[int] | None = None) -> str:
     track = song.tracks[track_idx]
     total = len(track.measures)
     b_end = min(total, bar_end or total)
@@ -892,7 +912,7 @@ def render_ascii_tab(song: gp.Song, track_idx: int = 0, bar_start: int = 1, bar_
                 top_lbl = ""
                 if b_i == 0:
                     sec = f"[{hdr.marker.title}]" if (hdr.marker and hdr.marker.title) else ""
-                    top_lbl = f"M{m.number}{sec}"
+                    top_lbl = f"M{m.number}{sec}" + ("?" if uncertain_bars and m.number in uncertain_bars else "")
                 if b.effect and b.effect.chord and b.effect.chord.name:
                     top_lbl = (top_lbl + " " + b.effect.chord.name).strip()
                 pm_tok = ("PM" if has_pm else "").ljust(w)
@@ -1029,8 +1049,7 @@ def song_to_events(
                 b_dur_sec = b_ticks * sec_per_tick
                 if b.status == gp.BeatStatus.normal and b.notes:
                     for n in b.notes:
-                        if n.type == gp.NoteType.dead:
-                            continue
+                        is_dead = n.type == gp.NoteType.dead
                         if tr.isPercussionTrack:
                             pitch = int(n.value)
                         else:
@@ -1053,6 +1072,11 @@ def song_to_events(
                         vel = max(25, min(127, int(n.velocity)))
                         eff = n.effect
                         note_len = b_dur_sec * 0.94
+                        if is_dead:
+                            # Dead/muted note: short low-velocity thud so onset
+                            # correlation sees the rhythmic hit.
+                            note_len = min(note_len, 0.05)
+                            vel = min(vel, 32)
                         if eff and eff.palmMute:
                             note_len = min(note_len, 0.14)
                             vel = int(vel * 0.8)
@@ -1251,9 +1275,23 @@ def cmd_inspect(args: argparse.Namespace) -> int:
 
 
 def cmd_ascii(args: argparse.Namespace) -> int:
-    song = load_song_any(Path(args.file))
+    path = Path(args.file)
+    song = load_song_any(path)
     b_start, b_end = parse_bar_range(args.bars, len(song.measureHeaders))
-    print(render_ascii_tab(song, track_idx=args.track, bar_start=b_start, bar_end=b_end, bars_per_line=args.bars_per_line))
+    uncertain: set[int] = set()
+    if path.suffix.lower() == ".json":
+        # tab.json measures may carry per-bar confidence (0..1) / uncertain flags;
+        # low-confidence bars get a '?' marker in the ASCII header.
+        try:
+            spec = json.loads(path.read_text(encoding="utf-8"))
+            track_spec = spec["tracks"][args.track]
+            for i, bar in enumerate(expand_track_measures(track_spec), start=1):
+                conf = bar.get("confidence")
+                if bar.get("uncertain") or (isinstance(conf, (int, float)) and conf < 0.55):
+                    uncertain.add(i)
+        except Exception:
+            uncertain = set()
+    print(render_ascii_tab(song, track_idx=args.track, bar_start=b_start, bar_end=b_end, bars_per_line=args.bars_per_line, uncertain_bars=uncertain))
     return 0
 
 
@@ -1323,6 +1361,7 @@ def cmd_validate(args: argparse.Namespace) -> int:
 
 
 def cmd_render(args: argparse.Namespace) -> int:
+    _require_dsp()
     song = load_song_any(Path(args.file))
     b_start, b_end = parse_bar_range(args.bars, len(song.measureHeaders))
     if args.track == "all":
@@ -1352,8 +1391,54 @@ def cmd_render(args: argparse.Namespace) -> int:
     return 0
 
 
+
+def _load_beat_times(spec: str | None) -> list[float] | None:
+    """Load per-beat timestamps (seconds) from a JSON list file or a prep.json
+    (beat_grid.beat_times). Beat 0 is Bar 1 beat 1 in the reference audio."""
+    if not spec:
+        return None
+    data = json.loads(Path(spec).read_text(encoding="utf-8"))
+    if isinstance(data, dict):
+        data = data.get("beat_grid", {}).get("beat_times") or data.get("beat_times")
+    if not data or len(data) < 4:
+        raise ValueError("--beat-times file must contain >=4 beat timestamps (JSON list or prep.json)")
+    return [float(x) for x in data]
+
+
+def _warp_ref_to_score(ref_full, sr: int, beat_times: list[float], elapsed_before_sec: float,
+                       beat_dur_sec: float, out_len: int):
+    """Piecewise-linear time warp: score time -> reference time via tracked beats.
+    Removes cumulative drift from human tempo variation before scoring."""
+    bt = np.asarray(beat_times, dtype=np.float64)
+    beat_idx = np.arange(len(bt), dtype=np.float64)
+    t_score = elapsed_before_sec + np.arange(out_len, dtype=np.float64) / sr
+    beat_float = t_score / beat_dur_sec
+    ref_t = np.interp(beat_float, beat_idx, bt)
+    # extrapolate beyond last tracked beat at local tempo
+    beyond = beat_float > beat_idx[-1]
+    if np.any(beyond):
+        local_dur = float(np.median(np.diff(bt[-8:]))) if len(bt) > 8 else beat_dur_sec
+        ref_t[beyond] = bt[-1] + (beat_float[beyond] - beat_idx[-1]) * local_dur
+    pos = ref_t * sr
+    return np.interp(pos, np.arange(len(ref_full), dtype=np.float64), ref_full).astype(np.float32)
+
+
+def _add_simple_reverb(y, sr: int, mix: float = 0.18, decay_sec: float = 0.28):
+    """Cheap exponential-noise reverb so dry synth vs reverberant reference
+    chroma comparison is less biased (verify false-positive mitigation)."""
+    if mix <= 0:
+        return y
+    rng = np.random.default_rng(1234)
+    ir_len = int(decay_sec * sr)
+    ir = rng.standard_normal(ir_len).astype(np.float32) * np.exp(-np.arange(ir_len) / (0.09 * sr)).astype(np.float32)
+    ir /= (np.sqrt(np.sum(ir ** 2)) + 1e-9)
+    wet = np.convolve(y, ir)[: len(y)].astype(np.float32)
+    return ((1.0 - mix) * y + mix * wet).astype(np.float32)
+
+
 def cmd_verify(args: argparse.Namespace) -> int:
     """Compare synthesized GP5 track against reference guitar.wav (Chroma + 48-bin Octave-CQT + Onset + Stereo A/B WAV)."""
+    _require_dsp()
     song = load_song_any(Path(args.file))
     b_start, b_end = parse_bar_range(args.bars, len(song.measureHeaders))
     t_idxs = [int(x.strip()) for x in args.track.split(",")] if args.track != "all" else [0]
@@ -1392,14 +1477,30 @@ def cmd_verify(args: argparse.Namespace) -> int:
     from audio_prep import load_mono
 
     ref_full, _ = load_mono(ref_path, sr=sr)
-    start_samp = max(0, int(round(offset_sec * sr)))
-    end_samp = min(len(ref_full), start_samp + len(syn))
-    ref = ref_full[start_samp:end_samp]
+    beat_times = _load_beat_times(getattr(args, "beat_times", None))
+    if beat_times:
+        # Dynamic beat map: warp reference onto the score grid (piecewise linear),
+        # so human tempo drift does not accumulate into bar misalignment.
+        elapsed_before = 0.0
+        if b_start > 1:
+            _, _, pre_w = song_to_events(song, track_indices=[], bar_start=1, bar_end=b_start - 1,
+                                         tempo_override=args.bpm, expand_repeats=args.expand_repeats)
+            elapsed_before = float(pre_w[-1][2]) if pre_w else 0.0
+        bpm_eff = float(args.bpm or song.tempo or 120.0)
+        ref = _warp_ref_to_score(ref_full, sr, beat_times, elapsed_before, 60.0 / bpm_eff, len(syn))
+        offset_sec = float(np.interp(elapsed_before / (60.0 / bpm_eff),
+                                     np.arange(len(beat_times), dtype=float), np.asarray(beat_times)))
+    else:
+        start_samp = max(0, int(round(offset_sec * sr)))
+        end_samp = min(len(ref_full), start_samp + len(syn))
+        ref = ref_full[start_samp:end_samp]
+    syn_score = _add_simple_reverb(syn, sr, mix=float(getattr(args, "reverb_mix", 0.18)))
     m_len = min(len(ref), len(syn))
     if m_len < sr:
         raise ValueError("Overlap between synthesized GP5 and reference audio is < 1 second; check --offset / --bar1-offset!")
     ref = ref[:m_len]
     syn = syn[:m_len]
+    syn_score = syn_score[:m_len]
 
     # Auto fine-lag alignment within +-0.35s using mildly smoothed onset envelope cross-correlation
     from scipy.ndimage import gaussian_filter1d
@@ -1407,7 +1508,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
     hop = 512
     fps = sr / hop
     env_ref = gaussian_filter1d(librosa.onset.onset_strength(y=ref, sr=sr, hop_length=hop), sigma=1.6)
-    env_syn = gaussian_filter1d(librosa.onset.onset_strength(y=syn, sr=sr, hop_length=hop), sigma=1.6)
+    env_syn = gaussian_filter1d(librosa.onset.onset_strength(y=syn_score, sr=sr, hop_length=hop), sigma=1.6)
     min_f = min(len(env_ref), len(env_syn))
     env_ref = env_ref[:min_f]
     env_syn = env_syn[:min_f]
@@ -1431,19 +1532,21 @@ def cmd_verify(args: argparse.Namespace) -> int:
             if lag_samp > 0:
                 ref = ref[lag_samp:]
                 syn = syn[: len(ref)]
+                syn_score = syn_score[: len(ref)]
             else:
                 syn = syn[-lag_samp:]
+                syn_score = syn_score[-lag_samp:]
                 ref = ref[: len(syn)]
             env_ref = gaussian_filter1d(librosa.onset.onset_strength(y=ref, sr=sr, hop_length=hop), sigma=1.6)
-            env_syn = gaussian_filter1d(librosa.onset.onset_strength(y=syn, sr=sr, hop_length=hop), sigma=1.6)
+            env_syn = gaussian_filter1d(librosa.onset.onset_strength(y=syn_score, sr=sr, hop_length=hop), sigma=1.6)
 
     # Dual pitch representation:
     # 1) 12-bin Pitch-Class Chroma (octave-invariant harmony check)
     # 2) 48-bin Octave-Aware CQT from E2..D#6 (catches octave-too-high / octave-too-low errors!)
     chroma_ref = librosa.feature.chroma_cqt(y=ref, sr=sr, hop_length=hop)
-    chroma_syn = librosa.feature.chroma_cqt(y=syn, sr=sr, hop_length=hop)
+    chroma_syn = librosa.feature.chroma_cqt(y=syn_score, sr=sr, hop_length=hop)
     cqt_ref = np.abs(librosa.cqt(y=ref, sr=sr, hop_length=hop, fmin=librosa.note_to_hz("E2"), n_bins=48, bins_per_octave=12))
-    cqt_syn = np.abs(librosa.cqt(y=syn, sr=sr, hop_length=hop, fmin=librosa.note_to_hz("E2"), n_bins=48, bins_per_octave=12))
+    cqt_syn = np.abs(librosa.cqt(y=syn_score, sr=sr, hop_length=hop, fmin=librosa.note_to_hz("E2"), n_bins=48, bins_per_octave=12))
     nf = min(chroma_ref.shape[1], chroma_syn.shape[1], cqt_ref.shape[1], cqt_syn.shape[1], len(env_ref), len(env_syn))
     chroma_ref = chroma_ref[:, :nf]
     chroma_syn = chroma_syn[:, :nf]
@@ -1453,72 +1556,115 @@ def cmd_verify(args: argparse.Namespace) -> int:
     env_syn = env_syn[:nf]
     bin_idx_48 = np.arange(48, dtype=np.float64)[:, None]
 
-    # Per-bar metrics
+    # Per-bar metrics with RMS activity classification (Issue #1):
+    # silent bars (both sides quiet) are EXCLUDED from scoring instead of
+    # being counted as 0%; missing/extra-note bars score 0 and are labelled.
+    # Thresholds are relative to each side's loud bars, not absolute.
+    def _bar_rms(arr, t0, t1):
+        seg = arr[int(t0 * sr): min(len(arr), int(t1 * sr))]
+        return float(np.sqrt(np.mean(seg ** 2))) if len(seg) else 0.0
+
+    ref_rms_all = [_bar_rms(ref, t0, t1) for _, t0, t1 in bar_windows]
+    syn_rms_all = [_bar_rms(syn, t0, t1) for _, t0, t1 in bar_windows]
+    def _rel_thresh(vals):
+        loud = float(np.percentile(vals, 90)) if vals else 0.0
+        return max(1e-4, loud * 10 ** (-35.0 / 20.0))  # -35 dB below loud bars
+    ref_thresh, syn_thresh = _rel_thresh(ref_rms_all), _rel_thresh(syn_rms_all)
+
     bar_scores: list[dict[str, Any]] = []
-    for bar_num, t0, t1 in bar_windows:
+    for (bar_num, t0, t1), bar_ref_energy, bar_syn_energy in zip(bar_windows, ref_rms_all, syn_rms_all):
         f0 = int(t0 * fps)
         f1 = min(nf, int(t1 * fps))
         if f1 - f0 < 4:
             continue
-        cr = chroma_ref[:, f0:f1]
-        cs = chroma_syn[:, f0:f1]
-        qr = cqt_ref[:, f0:f1]
-        qs = cqt_syn[:, f0:f1]
-        r_norms = np.linalg.norm(cr, axis=0)
-        s_norms = np.linalg.norm(cs, axis=0)
-        qr_norms = np.linalg.norm(qr, axis=0)
-        qs_norms = np.linalg.norm(qs, axis=0)
-        bar_ref_energy = float(np.sqrt(np.mean(ref[int(t0 * sr) : min(len(ref), int(t1 * sr))] ** 2)) + 1e-9)
-        bar_syn_energy = float(np.sqrt(np.mean(syn[int(t0 * sr) : min(len(syn), int(t1 * sr))] ** 2)) + 1e-9)
-
-        if bar_ref_energy < 0.008 and bar_syn_energy < 0.008:
-            chroma_sim = 1.0
-            oct_sim = 1.0
-            shift_st = 0.0
-            onset_corr = 1.0
-            active = False
-        elif bar_syn_energy < 0.008 or bar_ref_energy < 0.008:
-            chroma_sim = 0.0
-            oct_sim = 0.0
-            shift_st = 0.0
-            onset_corr = 0.0
-            active = True
+        ref_active = bar_ref_energy >= ref_thresh
+        syn_active = bar_syn_energy >= syn_thresh
+        if not ref_active and not syn_active:
+            category = "silent_excluded"
+        elif ref_active and not syn_active:
+            category = "missing_notes"
+        elif syn_active and not ref_active:
+            category = "extra_notes"
         else:
-            dots = np.sum(cr * cs, axis=0) / (r_norms * s_norms + 1e-9)
-            chroma_sim = float(np.mean(dots))
-            q_dots = np.sum(qr * qs, axis=0) / (qr_norms * qs_norms + 1e-9)
-            oct_sim = float(np.mean(q_dots))
-            cent_ref = np.sum(qr * bin_idx_48, axis=0) / (np.sum(qr, axis=0) + 1e-9)
-            cent_syn = np.sum(qs * bin_idx_48, axis=0) / (np.sum(qs, axis=0) + 1e-9)
-            shift_st = float(np.mean(cent_syn - cent_ref))
-            er = env_ref[f0:f1]
-            es = env_syn[f0:f1]
+            category = "active"
+
+        if category == "silent_excluded":
+            chroma_sim = oct_sim = onset_corr = None
+            shift_st = 0.0
+        elif category in ("missing_notes", "extra_notes"):
+            chroma_sim = oct_sim = onset_corr = 0.0
+            shift_st = 0.0
+        else:
+            cr, cs = chroma_ref[:, f0:f1], chroma_syn[:, f0:f1]
+            qr, qs = cqt_ref[:, f0:f1], cqt_syn[:, f0:f1]
+            # Frame weighting by min-side activity: reverb tails / bleed frames
+            # where one side is quiet contribute less (false-positive mitigation).
+            hop_samp = hop
+            fr_rms_r = np.array([_bar_rms(ref, (f0 + i) * hop_samp / sr, (f0 + i + 1) * hop_samp / sr) for i in range(f1 - f0)])
+            fr_rms_s = np.array([_bar_rms(syn, (f0 + i) * hop_samp / sr, (f0 + i + 1) * hop_samp / sr) for i in range(f1 - f0)])
+            w = np.minimum(fr_rms_r / (ref_thresh + 1e-9), fr_rms_s / (syn_thresh + 1e-9))
+            w = np.clip(w, 0.05, 1.0)
+            dots = np.sum(cr * cs, axis=0) / (np.linalg.norm(cr, axis=0) * np.linalg.norm(cs, axis=0) + 1e-9)
+            chroma_sim = float(np.average(dots, weights=w))
+            q_dots = np.sum(qr * qs, axis=0) / (np.linalg.norm(qr, axis=0) * np.linalg.norm(qs, axis=0) + 1e-9)
+            oct_sim = float(np.average(q_dots, weights=w))
+            # Pitch shift via best-lag cross-correlation of mean CQT profiles
+            # (centroid difference is biased by harmonic content). REPORTED
+            # only, never compensated: compensating would mask wrong tuning.
+            prof_r = np.average(qr, axis=1, weights=w); prof_r = prof_r / (np.linalg.norm(prof_r) + 1e-9)
+            prof_s = np.average(qs, axis=1, weights=w); prof_s = prof_s / (np.linalg.norm(prof_s) + 1e-9)
+            best_lag, best_sim = 0, -1.0
+            for lag in range(-12, 13):
+                if lag >= 0:
+                    sim = float(np.dot(prof_r[:48 - lag], prof_s[lag:])) if lag else float(np.dot(prof_r, prof_s))
+                else:
+                    sim = float(np.dot(prof_r[-lag:], prof_s[:48 + lag]))
+                if sim > best_sim:
+                    best_sim, best_lag = sim, lag
+            shift_st = float(best_lag)
+            er, es = env_ref[f0:f1], env_syn[f0:f1]
             onset_corr = float(np.corrcoef(er, es)[0, 1]) if (np.std(er) > 1e-6 and np.std(es) > 1e-6) else 0.0
-            active = True
 
         bar_scores.append({
             "bar": bar_num,
             "time_in_clip": f"{t0:.1f}-{t1:.1f}s",
-            "chroma_pct": round(max(0.0, chroma_sim) * 100.0, 1),
-            "octave_cqt_pct": round(max(0.0, oct_sim) * 100.0, 1),
+            "category": category,
+            "chroma_pct": None if chroma_sim is None else round(max(0.0, chroma_sim) * 100.0, 1),
+            "octave_cqt_pct": None if oct_sim is None else round(max(0.0, oct_sim) * 100.0, 1),
             "pitch_shift_st": round(shift_st, 1),
-            "onset_corr": round(onset_corr, 3),
-            "active": active,
+            "onset_corr": None if onset_corr is None else round(onset_corr, 3),
+            "ref_rms": round(bar_ref_energy, 5),
+            "syn_rms": round(bar_syn_energy, 5),
+            "active": category != "silent_excluded",
         })
 
-    active_bars = [b for b in bar_scores if b["active"]]
-    avg_chroma = round(float(np.mean([b["chroma_pct"] for b in active_bars])), 1) if active_bars else 0.0
-    avg_oct_cqt = round(float(np.mean([b["octave_cqt_pct"] for b in active_bars])), 1) if active_bars else 0.0
-    avg_shift_st = round(float(np.mean([b["pitch_shift_st"] for b in active_bars])), 1) if active_bars else 0.0
-    avg_onset = round(float(np.mean([b["onset_corr"] for b in active_bars])), 3) if active_bars else 0.0
-    worst = sorted(active_bars, key=lambda x: (x["octave_cqt_pct"] * 0.6 + x["chroma_pct"] * 0.4))[:5]
+    scored_bars = [b for b in bar_scores if b["category"] != "silent_excluded"]
+    silent_bars = [b["bar"] for b in bar_scores if b["category"] == "silent_excluded"]
+    # Energy-weighted totals: loud chorus bars count more than fade-out bars.
+    weights = np.array([max(b["ref_rms"], b["syn_rms"]) for b in scored_bars], dtype=float) if scored_bars else np.array([])
+    def _wavg(key):
+        if not scored_bars:
+            return 0.0
+        vals = np.array([b[key] for b in scored_bars], dtype=float)
+        return round(float(np.average(vals, weights=weights)), 1)
+    avg_chroma = _wavg("chroma_pct")
+    avg_oct_cqt = _wavg("octave_cqt_pct")
+    avg_shift_st = _wavg("pitch_shift_st")
+    avg_onset = round(float(np.average([b["onset_corr"] for b in scored_bars], weights=weights)), 3) if scored_bars else 0.0
+    worst = sorted(scored_bars, key=lambda x: (x["octave_cqt_pct"] * 0.6 + x["chroma_pct"] * 0.4))[:5]
 
     octave_warning = None
-    if active_bars and ((avg_chroma >= 80.0 and (avg_chroma - avg_oct_cqt) >= 14.0) or abs(avg_shift_st) >= 5.5):
+    if scored_bars and ((avg_chroma >= 80.0 and (avg_chroma - avg_oct_cqt) >= 14.0) or abs(avg_shift_st) >= 5.5):
         direction = "TOO HIGH (likely +1 octave)" if avg_shift_st > 0 else "TOO LOW (likely -1 octave)"
         octave_warning = (
             f"Pitch classes match ({avg_chroma}% Chroma) but 48-bin Octave-CQT is only {avg_oct_cqt}% "
             f"(centroid shift {avg_shift_st:+.1f} st -> tab sounds {direction})!"
+        )
+    tuning_shift_warning = None
+    if scored_bars and abs(avg_shift_st) > 1.0 and not octave_warning:
+        tuning_shift_warning = (
+            f"Mean pitch shift {avg_shift_st:+.1f} st exceeds 1 semitone (reported, NOT compensated): "
+            "check tab tuning / capo / reference tuning."
         )
 
     ab_info = None
@@ -1552,6 +1698,9 @@ def cmd_verify(args: argparse.Namespace) -> int:
         "overall_octave_cqt_pct": avg_oct_cqt,
         "mean_pitch_shift_st": avg_shift_st,
         "octave_warning": octave_warning,
+        "tuning_shift_warning": tuning_shift_warning,
+        "silent_excluded_bars": silent_bars,
+        "scored_bar_count": len(scored_bars),
         "overall_onset_corr": avg_onset,
         "worst_bars": worst,
         "per_bar": bar_scores,
@@ -1568,11 +1717,16 @@ def cmd_verify(args: argparse.Namespace) -> int:
         )
         if octave_warning:
             print(f"  [!] OCTAVE WARNING: {octave_warning}")
+        if tuning_shift_warning:
+            print(f"  [!] TUNING SHIFT WARNING: {tuning_shift_warning}")
+        if silent_bars:
+            print(f"  Silent bars excluded from scoring: {silent_bars}")
         print(f"  Lowest-Scoring Bars (inspect first!):")
         for w in worst:
             print(
                 f"    Bar {w['bar']:<3} ({w['time_in_clip']:<11}): "
                 f"Chroma={w['chroma_pct']:>5.1f}%  OctCQT={w['octave_cqt_pct']:>5.1f}%  Onset={w['onset_corr']:>6.3f}"
+                + (f"  [{w['category']}]" if w["category"] != "active" else "")
             )
         if ab_info:
             print(f"  Stereo A/B WAV : {ab_info['ab_wav']} ({ab_info['duration_sec']}s, {ab_info['size_mb']} MB | {ab_info['channels']})")
@@ -1627,6 +1781,8 @@ def main() -> int:
     p_ver.add_argument("--expand-repeats", action="store_true")
     p_ver.add_argument("--ab-out", help="Optional path to save <=34s Stereo L/R A/B WAV preview")
     p_ver.add_argument("--soundfont", help="Optional path to custom .sf2 SoundFont file")
+    p_ver.add_argument("--beat-times", help="JSON list file or prep.json with tracked beat_times for dynamic (piecewise-linear) alignment")
+    p_ver.add_argument("--reverb-mix", type=float, default=0.18, help="Simple reverb mix applied to synth before scoring (0=off, default 0.18)")
     p_ver.add_argument("--json", action="store_true")
     p_ver.set_defaults(func=cmd_verify)
 
