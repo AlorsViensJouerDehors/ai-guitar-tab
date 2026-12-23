@@ -166,6 +166,13 @@ def enumerate_event_candidates(
                     if len(f_by_low) >= 2 and (f_by_low[1] - f_by_low[0]) == 2:
                         cost -= 1.2
 
+                # Barre recognition: >=3 notes sharing the minimum fret across
+                # >=3 strings is a standard barre shape, not a stretch.
+                if fretted and len(combo) >= 3:
+                    barre_count = sum(1 for f in frets if f == min(fretted) and f > 0)
+                    if barre_count >= 3:
+                        cost -= 1.6
+
                 # Natural pitch-string monotonicity (higher pitch on thinner string)
                 pitches_by_str = [open_pitches[s - 1] + f for s, f in sorted_by_str]
                 for i in range(len(pitches_by_str) - 1):
@@ -395,24 +402,49 @@ def revoice_tab_json(
             val *= 2.0 / 3.0
         return val
 
+    # Collect beats in arrangement-expanded order, keeping references to the
+    # actual beat dicts (pattern definitions / inline measures / measures) so
+    # write-back updates the declarative structure in place. Pattern bars
+    # reused by the arrangement are solved once in context and written back
+    # to the shared pattern definition.
+    expanded_bars: list[dict[str, Any]] = []
+    patterns = track.get("patterns", {}) or {}
+    if track.get("arrangement"):
+        for item in track["arrangement"]:
+            repeat = int(item.get("repeat", 1))
+            if "pattern" in item:
+                pat_bars = patterns.get(item["pattern"], [])
+                for _ in range(repeat):
+                    expanded_bars.extend(pat_bars)
+            elif "measures" in item:
+                for _ in range(repeat):
+                    expanded_bars.extend(item["measures"])
+    expanded_bars.extend(track.get("measures", []) or [])
+    # Patterns not referenced by arrangement still get revoiced.
+    referenced = {id(b) for b in expanded_bars}
+    for pat_bars in patterns.values():
+        for b in pat_bars:
+            if id(b) not in referenced:
+                expanded_bars.append(b)
+
     events: list[dict[str, Any]] = []
-    beat_refs: list[tuple[int, int, list[Any]]] = []  # (m_idx, b_idx, original_notes)
+    beat_refs: list[dict[str, Any]] = []  # actual beat dicts
     cur_beat = 0.0
-    for m_idx, m in enumerate(track.get("measures", [])):
-        for b_idx, b in enumerate(m.get("beats", [])):
+    for m in expanded_bars:
+        for b in m.get("beats", []):
             raw_notes = b.get("n", b.get("notes", []))
             pitches = []
             for n in raw_notes:
                 if isinstance(n, list) and len(n) >= 2 and isinstance(n[1], int):
-                    s, f = int(n[0]), int(n[1])
-                    if 1 <= s <= len(old_open):
-                        pitches.append(old_open[s - 1] + f)
+                    s_, f_ = int(n[0]), int(n[1])
+                    if 1 <= s_ <= len(old_open):
+                        pitches.append(old_open[s_ - 1] + f_)
                 elif isinstance(n, dict) and isinstance(n.get("fret"), int):
-                    s, f = int(n["string"]), int(n["fret"])
-                    if 1 <= s <= len(old_open):
-                        pitches.append(old_open[s - 1] + f)
+                    s_, f_ = int(n["string"]), int(n["fret"])
+                    if 1 <= s_ <= len(old_open):
+                        pitches.append(old_open[s_ - 1] + f_)
             events.append({"pitches": pitches, "beat_pos": cur_beat})
-            beat_refs.append((m_idx, b_idx, raw_notes))
+            beat_refs.append(b)
             cur_beat += beat_len(b.get("d", b.get("duration", "8")))
 
     solved = solve_fingering(
@@ -426,22 +458,21 @@ def revoice_tab_json(
 
     track["tuning"] = new_tuning
     track["capo"] = new_capo
-    for (m_idx, b_idx, raw_notes), new_sf in zip(beat_refs, solved):
+    for b, new_sf in zip(beat_refs, solved):
         if not new_sf:
             continue
-        # Match flags from old notes by pitch if possible
+        raw_notes = b.get("n", b.get("notes", []))
         pitch_to_flags: dict[int, Any] = {}
         for n in raw_notes:
             if isinstance(n, list) and len(n) >= 3 and isinstance(n[1], int):
-                s, f = int(n[0]), int(n[1])
-                if 1 <= s <= len(old_open):
-                    pitch_to_flags[old_open[s - 1] + f] = n[2]
+                s_, f_ = int(n[0]), int(n[1])
+                if 1 <= s_ <= len(old_open):
+                    pitch_to_flags[old_open[s_ - 1] + f_] = n[2]
         rebuilt = []
-        for s, f in new_sf:
-            p = new_open[s - 1] + f
-            flg = pitch_to_flags.get(p)
-            rebuilt.append([s, f, flg] if flg else [s, f])
-        b = track["measures"][m_idx]["beats"][b_idx]
+        for s_, f_ in new_sf:
+            p_ = new_open[s_ - 1] + f_
+            flg = pitch_to_flags.get(p_)
+            rebuilt.append([s_, f_, flg] if flg else [s_, f_])
         if "n" in b:
             b["n"] = rebuilt
         else:

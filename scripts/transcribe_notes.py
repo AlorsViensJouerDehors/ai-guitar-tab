@@ -35,7 +35,7 @@ import soundfile as sf
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
 
-from audio_prep import load_mono, parse_timestamp
+from audio_prep import load_mono, load_stereo, parse_timestamp
 from fretboard_solver import resolve_tuning, solve_fingering
 from gp_tool import QUARTER_TICKS, decompose_ticks_to_durations, duration_ticks
 
@@ -115,6 +115,13 @@ def suppress_overtone_ghosts(
                 interval = ev["pitch"] - other["pitch"]
                 # Classic overtone intervals: octave (12), 12th (19), 2-octave (24)
                 if interval in (12, 19, 24):
+                    # Power/barre-chord top-note protection: a real chord tone
+                    # attacks together with the root, sustains comparably and
+                    # is not drastically weaker. Ghosts usually decay faster.
+                    aligned = abs(other["start"] - ev["start"]) <= 0.02
+                    sustained = ev["dur"] >= other["dur"] * 0.8
+                    if aligned and sustained and ev["amp"] >= other["amp"] * 0.45:
+                        continue
                     if ev["amp"] < other["amp"] * 0.72:
                         is_ghost = True
                         break
@@ -134,6 +141,7 @@ def analyze_lead_with_torchcrepe(
     fmin: float = 80.0,
     fmax: float = 1200.0,
     hop_ms: float = 20.0,
+    model: str = "full",
 ) -> dict[str, Any]:
     """Run CUDA TorchCREPE monophonic pitch tracker for high-precision solo / melody / bend inspection."""
     import torch
@@ -151,7 +159,7 @@ def analyze_lead_with_torchcrepe(
         hop_length=hop_length,
         fmin=fmin,
         fmax=fmax,
-        model="tiny",
+        model=model,
         batch_size=1024,
         device=device,
         return_periodicity=True,
@@ -204,7 +212,106 @@ def analyze_lead_with_torchcrepe(
                     })
                 in_seg = False
 
-    return {"device": device, "note_count": len(notes), "notes": notes}
+    return {"device": device, "model": model, "note_count": len(notes), "notes": notes}
+
+
+
+def fuse_engine_events(
+    sources: dict[str, list[dict[str, Any]]],
+    weights: dict[str, float] | None = None,
+    single_source_min_conf: float = 0.55,
+) -> list[dict[str, Any]]:
+    """Confidence fusion across transcription engines.
+
+    Events from different engines with the same pitch and onset within 60ms
+    are clustered. Multi-engine agreement is adopted with boosted confidence;
+    single-engine events survive only above a confidence threshold (they are
+    the usual ghost/bleed suspects). Each output event carries `confidence`
+    and `sources`. Configurable via weights/threshold.
+    """
+    weights = weights or {}
+    tagged: list[dict[str, Any]] = []
+    for src_name, evs in sources.items():
+        w = float(weights.get(src_name, 1.0))
+        for e in evs:
+            conf = float(e.get("confidence", e.get("amp", e.get("conf", 0.5))))
+            tagged.append({**e, "_src": src_name, "_w": w, "_conf": conf})
+    tagged.sort(key=lambda x: (x["start"], x["pitch"]))
+
+    clusters: list[list[dict[str, Any]]] = []
+    for ev in tagged:
+        placed = False
+        for cl in clusters[-24:]:
+            head = cl[0]
+            if head["pitch"] == ev["pitch"] and abs(head["start"] - ev["start"]) <= 0.06:
+                if all(c["_src"] != ev["_src"] for c in cl):
+                    cl.append(ev)
+                    placed = True
+                    break
+        if not placed:
+            clusters.append([ev])
+
+    out: list[dict[str, Any]] = []
+    for cl in clusters:
+        srcs = sorted({c["_src"] for c in cl})
+        wsum = sum(c["_w"] for c in cl)
+        conf = sum(c["_conf"] * c["_w"] for c in cl) / max(wsum, 1e-9)
+        if len(srcs) >= 2:
+            conf = min(1.0, conf + 0.18 * (len(srcs) - 1))
+        elif conf < single_source_min_conf:
+            continue
+        base = max(cl, key=lambda c: c["_w"] * c["_conf"])
+        merged = {k: v for k, v in base.items() if not k.startswith("_")}
+        merged["start"] = float(np.average([c["start"] for c in cl], weights=[c["_w"] for c in cl]))
+        merged["end"] = float(max(c["end"] for c in cl))
+        merged["dur"] = max(0.02, merged["end"] - merged["start"])
+        merged["amp"] = float(max(c.get("amp", c["_conf"]) for c in cl))
+        merged["confidence"] = round(float(conf), 3)
+        merged["sources"] = srcs
+        out.append(merged)
+    out.sort(key=lambda x: (x["start"], x["pitch"]))
+    return out
+
+
+def run_external_transcriber(wav_path: Path, engine: str) -> list[dict[str, Any]]:
+    """Optional external transcription backend interface.
+
+    - engine='muscriptor': uses a user-installed `muscriptor` package if
+      present. Weights are NOT bundled (CC BY-NC); users download them
+      themselves. Raises with guidance when unavailable.
+    - engine='external': runs AI_GUITAR_TAB_TRANSCRIBER_CMD template with
+      {input} {output}; the command must write events JSON
+      [{start,end,pitch,amp}, ...]. No third-party (e.g. GPL) code is
+      vendored or imported by this project.
+    """
+    if engine == "muscriptor":
+        try:
+            import muscriptor  # type: ignore
+        except ImportError as exc:
+            raise RuntimeError(
+                "MuScriptor backend not installed. Install it yourself and download "
+                "its weights (CC BY-NC, non-commercial) from Hugging Face, or use "
+                "--engine basic-pitch / external. This project bundles no weights."
+            ) from exc
+        raise RuntimeError(
+            "muscriptor package found but its API varies by version; wrap it via "
+            "--engine external with AI_GUITAR_TAB_TRANSCRIBER_CMD instead."
+        )
+    import shlex
+    import subprocess as _sp
+    tmpl = os.environ.get("AI_GUITAR_TAB_TRANSCRIBER_CMD")
+    if not tmpl:
+        raise RuntimeError("engine=external requires AI_GUITAR_TAB_TRANSCRIBER_CMD template with {input} {output}")
+    with tempfile.TemporaryDirectory(prefix="gtab_ext_") as tmp:
+        out_json = Path(tmp) / "events.json"
+        cmd = tmpl.format(input=shlex.quote(str(wav_path)), output=shlex.quote(str(out_json)))
+        _sp.check_call(cmd, shell=True)
+        events = json.loads(out_json.read_text(encoding="utf-8"))
+    for e in events:
+        e.setdefault("dur", max(0.02, float(e["end"]) - float(e["start"])))
+        e.setdefault("amp", float(e.get("confidence", 0.7)))
+        e.setdefault("bend_semis", 0.0)
+    return events
 
 
 def quantize_events_to_tab_json(
@@ -344,7 +451,14 @@ def quantize_events_to_tab_json(
                 d_str = f"{d_val}{'.' if d_dot else ''}"
                 beats.append({"d": d_str})
 
-        measures.append({"beats": beats})
+        bar_confs = [float(e.get("confidence", e.get("amp", 0.7)))
+                     for s_ in active_in_bar for e in clean_buckets[s_]]
+        measure_obj: dict[str, Any] = {"beats": beats}
+        if bar_confs:
+            measure_obj["confidence"] = round(float(np.mean(bar_confs)), 3)
+            if measure_obj["confidence"] < 0.55:
+                measure_obj["uncertain"] = True
+        measures.append(measure_obj)
 
     return {
         "title": title,
@@ -393,7 +507,15 @@ def main() -> int:
     parser.add_argument("--max-poly", type=int, default=4, help="Max simultaneous notes per beat slot (default: 4)")
     parser.add_argument("--prefer-pos", type=float, help="Target fret position bias for fretboard solver")
     parser.add_argument("--no-open", action="store_true", help="Disable open-string preference")
-    parser.add_argument("--crepe", action="store_true", help="Also run CUDA TorchCREPE monophonic pitch/bend report")
+    parser.add_argument("--crepe", action="store_true", help="Run TorchCREPE and fuse its notes into the draft (confidence fusion)")
+    parser.add_argument("--crepe-model", default="full", choices=["tiny", "small", "medium", "large", "full"],
+                        help="TorchCREPE model size (default full; tiny is fastest/lowest accuracy)")
+    parser.add_argument("--engine", default="basic-pitch", choices=["basic-pitch", "muscriptor", "external"],
+                        help="Transcription backend (muscriptor/external are user-installed, no bundled weights/code)")
+    parser.add_argument("--channel", default="mono", choices=["mono", "left", "right", "mid", "side"],
+                        help="Stereo channel selection for hard-panned dual guitars")
+    parser.add_argument("--fusion-single-min-conf", type=float, default=0.55,
+                        help="Min confidence for single-engine events to survive fusion")
     parser.add_argument("--crepe-out", help="Optional JSON path for TorchCREPE lead contour report")
     parser.add_argument("--raw-events-out", help="Optional JSON path for raw cleaned note events")
     args = parser.parse_args()
@@ -411,7 +533,13 @@ def main() -> int:
     end_sec = parse_timestamp(args.end)
 
     sr = 22050
-    y, _ = load_mono(src, sr=sr, start=start_sec, end=end_sec)
+    if args.channel == "mono":
+        y, _ = load_mono(src, sr=sr, start=start_sec, end=end_sec)
+    else:
+        stereo, _ = load_stereo(src, sr=sr, start=start_sec, end=end_sec)
+        y = {"left": stereo[0], "right": stereo[1],
+             "mid": 0.5 * (stereo[0] + stereo[1]),
+             "side": 0.5 * (stereo[0] - stereo[1])}[args.channel].astype(np.float32)
     if args.mix_other:
         y2, _ = load_mono(Path(args.mix_other), sr=sr, start=start_sec, end=end_sec)
         m = min(len(y), len(y2))
@@ -439,16 +567,37 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="gtab_bp_") as tmp:
         wav_tmp = Path(tmp) / "input.wav"
         sf.write(str(wav_tmp), y, sr, subtype="PCM_16")
-        raw_events = run_basic_pitch_onnx(
-            wav_tmp,
-            onset_threshold=args.onset_th,
-            frame_threshold=args.frame_th,
-            min_note_len_ms=args.min_len_ms,
-            min_freq=min_freq,
-            max_freq=max_freq,
-        )
+        if args.engine == "basic-pitch":
+            raw_events = run_basic_pitch_onnx(
+                wav_tmp,
+                onset_threshold=args.onset_th,
+                frame_threshold=args.frame_th,
+                min_note_len_ms=args.min_len_ms,
+                min_freq=min_freq,
+                max_freq=max_freq,
+            )
+        else:
+            raw_events = run_external_transcriber(wav_tmp, args.engine)
 
     cleaned = suppress_overtone_ghosts(raw_events, min_amp=args.min_amp)
+    for e in cleaned:
+        e.setdefault("confidence", round(float(e.get("amp", 0.7)), 3))
+        e.setdefault("sources", [args.engine])
+
+    crepe_rep = None
+    if args.crepe:
+        crepe_rep = analyze_lead_with_torchcrepe(
+            y, sr=sr, fmin=min_freq, fmax=max_freq, model=args.crepe_model)
+        crepe_events = [{
+            "start": n["start"], "end": n["end"], "dur": max(0.02, n["end"] - n["start"]),
+            "pitch": n["pitch"], "amp": n["conf"], "confidence": n["conf"],
+            "bend_semis": n.get("bend_semis", 0.0),
+        } for n in crepe_rep["notes"]]
+        cleaned = fuse_engine_events(
+            {args.engine: cleaned, "crepe": crepe_events},
+            weights={args.engine: 1.0, "crepe": 0.8},
+            single_source_min_conf=args.fusion_single_min_conf,
+        )
 
     if args.raw_events_out:
         rp = Path(args.raw_events_out)
@@ -488,13 +637,14 @@ def main() -> int:
         "bars_generated": len(tab_json["tracks"][0]["measures"]),
     }
 
-    if args.crepe:
-        crepe_rep = analyze_lead_with_torchcrepe(y, sr=sr, fmin=min_freq, fmax=max_freq)
+    if crepe_rep is not None:
         crepe_path = Path(args.crepe_out) if args.crepe_out else out_p.with_suffix(".crepe.json")
         crepe_path.write_text(json.dumps(crepe_rep, ensure_ascii=False, indent=2), encoding="utf-8")
         summary["crepe_json"] = str(crepe_path)
         summary["crepe_notes"] = crepe_rep["note_count"]
         summary["crepe_device"] = crepe_rep["device"]
+        summary["crepe_model"] = crepe_rep["model"]
+        summary["fused_notes"] = len(cleaned)
 
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0

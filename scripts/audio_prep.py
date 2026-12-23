@@ -93,18 +93,23 @@ def safe_slug(text: str) -> str:
     return slug[:48] or "audio"
 
 
-def load_mono(path: Path, sr: int = 22050, start: float | None = None, end: float | None = None) -> tuple[np.ndarray, int]:
-    """Robustly load mono float32 audio (falls back to ffmpeg for flac/mp3/mp4 if needed)."""
+def load_stereo(path: Path, sr: int = 22050, start: float | None = None, end: float | None = None) -> tuple[np.ndarray, int]:
+    """Load audio as (2, N) float32 stereo (mono sources duplicated).
+    Preserves L/R pan information that load_mono used to discard."""
     try:
         info = sf.info(str(path))
         file_sr = info.samplerate
         s0 = int((start or 0.0) * file_sr)
         s1 = int(end * file_sr) if end is not None else None
         data, file_sr = sf.read(str(path), start=s0, stop=s1, dtype="float32", always_2d=True)
-        mono = np.mean(data, axis=1)
+        if data.shape[1] == 1:
+            data = np.repeat(data, 2, axis=1)
+        elif data.shape[1] > 2:
+            data = data[:, :2]
+        stereo = data.T
         if file_sr != sr:
-            mono = librosa.resample(mono, orig_sr=file_sr, target_sr=sr)
-        return mono.astype(np.float32), sr
+            stereo = np.stack([librosa.resample(ch, orig_sr=file_sr, target_sr=sr) for ch in stereo])
+        return stereo.astype(np.float32), sr
     except Exception:
         ffmpeg, _ = ensure_ffmpeg()
         with tempfile.TemporaryDirectory(prefix="gtab_load_") as tmp:
@@ -115,16 +120,56 @@ def load_mono(path: Path, sr: int = 22050, start: float | None = None, end: floa
             cmd += ["-i", str(path)]
             if end is not None:
                 cmd += ["-t", f"{max(0.1, end - (start or 0.0)):.3f}"]
-            cmd += ["-ar", str(sr), "-ac", "1", "-c:a", "pcm_f32le", str(wav)]
+            cmd += ["-ar", str(sr), "-ac", "2", "-c:a", "pcm_f32le", str(wav)]
             subprocess.check_call(cmd)
-            mono, file_sr = sf.read(str(wav), dtype="float32")
-            return mono.astype(np.float32), file_sr
+            data, file_sr = sf.read(str(wav), dtype="float32", always_2d=True)
+            return data.T.astype(np.float32), file_sr
+
+
+def load_mono(path: Path, sr: int = 22050, start: float | None = None, end: float | None = None) -> tuple[np.ndarray, int]:
+    """Robustly load mono float32 audio (falls back to ffmpeg for flac/mp3/mp4 if needed)."""
+    stereo, out_sr = load_stereo(path, sr=sr, start=start, end=end)
+    return np.mean(stereo, axis=0).astype(np.float32), out_sr
+
+
+def stereo_pan_report(stereo: np.ndarray, sr: int) -> dict[str, Any]:
+    """Summarize L/R balance & correlation: hard-panned rhythm/lead guitars
+    show up as low correlation + side energy. First step toward per-channel
+    transcription (full dual-channel pipeline is future work)."""
+    if stereo.ndim != 2 or stereo.shape[0] < 2 or stereo.shape[1] < sr:
+        return {"channels": 1}
+    left, right = stereo[0], stereo[1]
+    rms_l = float(np.sqrt(np.mean(left ** 2)) + 1e-10)
+    rms_r = float(np.sqrt(np.mean(right ** 2)) + 1e-10)
+    mid = 0.5 * (left + right)
+    side = 0.5 * (left - right)
+    rms_mid = float(np.sqrt(np.mean(mid ** 2)) + 1e-10)
+    rms_side = float(np.sqrt(np.mean(side ** 2)) + 1e-10)
+    corr = float(np.corrcoef(left, right)[0, 1]) if np.std(left) > 1e-9 and np.std(right) > 1e-9 else 1.0
+    # Per-second pan of the louder channel to spot alternating L/R guitars
+    pan_series = []
+    for i in range(0, len(left) - sr, sr * 4):
+        seg_l = float(np.sqrt(np.mean(left[i:i + sr] ** 2)))
+        seg_r = float(np.sqrt(np.mean(right[i:i + sr] ** 2)))
+        pan_series.append(round((seg_r - seg_l) / (seg_r + seg_l + 1e-10), 2))
+    return {
+        "channels": 2,
+        "rms_left_db": round(20 * np.log10(rms_l), 1),
+        "rms_right_db": round(20 * np.log10(rms_r), 1),
+        "balance_db": round(20 * np.log10(rms_r / rms_l), 2),
+        "lr_correlation": round(corr, 3),
+        "side_to_mid_db": round(20 * np.log10(rms_side / rms_mid), 1),
+        "pan_series_4s": pan_series[:60],
+        "hint": ("strong stereo separation: consider --channel left/right transcription passes"
+                 if corr < 0.6 or rms_side > rms_mid * 0.5 else "mostly mono-compatible"),
+    }
 
 
 def find_or_separate_stems(
     audio_path: Path,
     stems: str = "all",
     model: str = "htdemucs_6s",
+    backend: str = "demucs",
     device: str = "auto",
     segment: float = 7.0,
     shifts: int = 1,
@@ -150,6 +195,26 @@ def find_or_separate_stems(
         if all(s in existing and Path(existing[s]).exists() for s in wanted):
             manifest["cached"] = True
             return manifest
+
+    if backend == "external":
+        # External separator interface (e.g. BS-RoFormer via audio-separator):
+        # AI_GUITAR_TAB_SEPARATOR_CMD is a shell template with {input} {outdir};
+        # it must write <stem>.wav files into {outdir}. No third-party code or
+        # weights are bundled with this project.
+        import shlex
+        tmpl = os.environ.get("AI_GUITAR_TAB_SEPARATOR_CMD")
+        if not tmpl:
+            raise RuntimeError("backend=external requires AI_GUITAR_TAB_SEPARATOR_CMD env template with {input} {outdir}")
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cmd = tmpl.format(input=shlex.quote(str(audio_path)), outdir=shlex.quote(str(cache_dir)))
+        subprocess.check_call(cmd, shell=True)
+        saved = {s_: str(cache_dir / f"{s_}.wav") for s_ in wanted if (cache_dir / f"{s_}.wav").exists()}
+        if not saved:
+            raise RuntimeError(f"External separator produced no stems in {cache_dir}")
+        manifest = {"source_file": str(audio_path), "model": model, "backend": "external",
+                    "cached": False, "output_dir": str(cache_dir), "stems": saved}
+        manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+        return manifest
 
     try:
         import torch
@@ -285,6 +350,25 @@ def build_chord_templates() -> tuple[list[str], np.ndarray]:
         names.append(f"{NOTE_NAMES[root]}5")
         mats.append(v / np.linalg.norm(v))
     return names, np.vstack(mats)
+
+
+
+def _anchored_beat_times(tracked, anchor_offset: float, beat_dur: float) -> list[float]:
+    if tracked is None or len(tracked) < 4:
+        return []
+    idx = np.rint((np.asarray(tracked, dtype=float) - anchor_offset) / beat_dur).astype(int)
+    by_idx: dict[int, float] = {}
+    for i, t in zip(idx, tracked):
+        if i >= 0 and i not in by_idx:
+            by_idx[int(i)] = float(t)
+    if not by_idx:
+        return []
+    max_i = max(by_idx)
+    out = []
+    for i in range(max_i + 1):
+        out.append(round(by_idx.get(i, anchor_offset + i * beat_dur), 4))
+    out[0] = round(float(anchor_offset), 4)
+    return out
 
 
 def estimate_beat_grid(
@@ -437,6 +521,11 @@ def estimate_beat_grid(
         "tempo_jitter_ms": tempo_jitter_ms,
         "tempo_stability": "rock-steady" if tempo_jitter_ms < 25 else ("moderate" if tempo_jitter_ms < 55 else "drifting/rubato"),
         "tracked_beat_count": int(len(beat_times)),
+        # Dynamic beat map anchored so index 0 = Bar 1 beat 1
+        # (first_downbeat_sec); tracked beats are snapped onto integer beat
+        # indices, gaps filled at the fitted tempo. Used by verify/chord-probe
+        # --beat-times for piecewise-linear alignment.
+        "beat_times": _anchored_beat_times(beat_times, anchor_offset, beat_dur),
     }
 
 
@@ -616,7 +705,14 @@ def analyze_song(
         if o_all > g_all * 0.55:
             other_bleed_warning = True
 
+    try:
+        guitar_stereo, _ = load_stereo(guitar_path, sr=sr)
+        stereo_info = stereo_pan_report(guitar_stereo, sr)
+    except Exception:
+        stereo_info = {"channels": 1}
+
     return {
+        "stereo_guitar": stereo_info,
         "source_file": str(audio_path),
         "duration_sec": round(total_sec, 2),
         "stems": stems,
@@ -646,6 +742,9 @@ def print_prep_report(rep: dict[str, Any]) -> None:
     )
     print(f"[Key & Tuning] Key: {k['best_key']} (r={k['confidence']}) | Top: {[c['key'] for c in k['top_candidates']]}")
     print(f"               Lowest guitar note: {rep['lowest_guitar_note']} (MIDI {rep['lowest_guitar_midi']}) -> {rep['tuning_hint']}")
+    st = rep.get("stereo_guitar", {})
+    if st.get("channels") == 2:
+        print(f"[Stereo] L {st['rms_left_db']}dB R {st['rms_right_db']}dB balance {st['balance_db']}dB corr {st['lr_correlation']} side/mid {st['side_to_mid_db']}dB -> {st['hint']}")
     if rep["other_bleed_warning"]:
         print("  [!] WARNING: other.wav has strong energy relative to guitar.wav — inspect/listen to other.wav for leaked lead/distorted guitar!")
 
@@ -751,11 +850,20 @@ def _parse_bar_list(spec: str) -> list[int]:
     return sorted(set(bars))
 
 
-def _harmonic_template_48(midis: list[int], fmin_midi: int = 40, n_bins: int = 48) -> np.ndarray:
-    """Build idealized guitar harmonic spectrum template (f0 + 2nd + 3rd + 4th harmonic) across 48 semitones."""
+HARMONIC_PROFILES = {
+    # (semitone offset, weight) per harmonic; distorted guitar has much
+    # stronger odd harmonics than clean.
+    "clean": [(0, 1.0), (12, 0.72), (19, 0.42), (24, 0.28)],
+    "distorted": [(0, 1.0), (12, 0.85), (19, 0.68), (24, 0.52), (28, 0.38), (31, 0.26)],
+}
+
+
+def _harmonic_template_48(midis: list[int], fmin_midi: int = 40, n_bins: int = 48,
+                          profile: str = "clean") -> np.ndarray:
+    """Build idealized guitar harmonic spectrum template across 48 semitones."""
     vec = np.zeros(n_bins, dtype=np.float64)
     for m in midis:
-        for h_semi, w in [(0, 1.0), (12, 0.72), (19, 0.42), (24, 0.28)]:
+        for h_semi, w in HARMONIC_PROFILES.get(profile, HARMONIC_PROFILES["clean"]):
             idx = (m + h_semi) - fmin_midi
             if 0 <= idx < n_bins:
                 vec[idx] += w
@@ -764,27 +872,39 @@ def _harmonic_template_48(midis: list[int], fmin_midi: int = 40, n_bins: int = 4
 
 
 def _build_exact_octave_chord_bank(root_filter: str | None = None) -> list[tuple[str, list[int]]]:
-    """Generate exact-octave guitar voicing templates (low & high registers) for chord-probe."""
-    qualities: list[tuple[str, list[int]]] = [
-        ("5", [0, 7, 12]),
-        ("sus4", [0, 5, 7, 12]),
-        ("sus2", [0, 2, 7, 12]),
-        ("add9", [0, 7, 14]),
-        ("maj", [0, 4, 7, 12]),
-        ("min", [0, 3, 7, 12]),
-        ("7", [0, 4, 7, 10]),
-        ("m7", [0, 3, 7, 10]),
-        ("maj7", [0, 4, 7, 11]),
-        ("6", [0, 7, 9, 12]),
-        ("m11", [0, 3, 7, 10, 17]),
-        ("7sus4", [0, 5, 7, 10]),
-    ]
+    """Generate exact-octave GUITAR voicing templates: CAGED open shapes,
+    E/A-shape barres, power chords and drop-2 voicings (not piano close
+    position). Intervals are relative to the root, low register."""
+    # quality -> list of (shape_name, intervals_from_root)
+    qualities: dict[str, list[tuple[str, list[int]]]] = {
+        "5": [("power", [0, 7, 12]), ("power+oct", [0, 7, 12, 19])],
+        "maj": [("open/CAGED", [0, 7, 12, 16, 19, 24]),
+                ("E-barre", [0, 7, 12, 16, 19, 24]),
+                ("A-barre", [0, 7, 12, 16, 19]),
+                ("drop2", [0, 11, 16, 19]),
+                ("triad", [0, 4, 7, 12])],
+        "min": [("open/CAGED", [0, 7, 12, 15, 19, 24]),
+                ("E-barre", [0, 7, 12, 15, 19, 24]),
+                ("A-barre", [0, 7, 12, 15, 19]),
+                ("drop2", [0, 10, 15, 19]),
+                ("triad", [0, 3, 7, 12])],
+        "7": [("E-barre", [0, 7, 10, 16, 19, 24]), ("A-barre", [0, 7, 10, 16, 19]),
+              ("drop2", [0, 10, 16, 19])],
+        "m7": [("E-barre", [0, 7, 10, 15, 19, 24]), ("A-barre", [0, 7, 10, 15, 19]),
+               ("drop2", [0, 10, 15, 19])],
+        "maj7": [("open", [0, 7, 11, 16, 19, 24]), ("drop2", [0, 11, 16, 19])],
+        "sus4": [("open", [0, 7, 12, 17, 19, 24]), ("barre", [0, 7, 12, 17, 19])],
+        "sus2": [("open", [0, 7, 14, 19, 24]), ("add9-shape", [0, 7, 14, 19])],
+        "add9": [("open", [0, 7, 14, 16, 19, 24])],
+        "6": [("open", [0, 7, 9, 16, 19, 24])],
+        "m11": [("open", [0, 7, 10, 15, 17, 24])],
+        "7sus4": [("barre", [0, 7, 10, 17, 19])],
+    }
     roots_allowed: set[int] | None = None
     if root_filter:
         roots_allowed = set()
         for tok in root_filter.split(","):
             tok = tok.strip().replace("♯", "#").replace("♭", "b")
-            # Normalize enharmonics
             enh = {"Db": "C#", "D#": "Eb", "Gb": "F#", "G#": "Ab", "A#": "Bb"}
             tok = enh.get(tok, tok)
             if tok in NOTE_NAMES:
@@ -795,12 +915,18 @@ def _build_exact_octave_chord_bank(root_filter: str | None = None) -> list[tuple
         if roots_allowed is not None and r_pc not in roots_allowed:
             continue
         r_name = NOTE_NAMES[r_pc]
-        # Low guitar root in E2(40)..Eb3(51)
         low_root = 40 + ((r_pc - 4) % 12)
         high_root = low_root + 12
-        for q_name, ivs in qualities:
-            bank.append((f"{r_name}{q_name} (low, root={librosa.midi_to_note(low_root)})", [low_root + iv for iv in ivs]))
-            bank.append((f"{r_name}{q_name} (high, root={librosa.midi_to_note(high_root)})", [high_root + iv for iv in ivs]))
+        for q_name, shapes in qualities.items():
+            seen: set[tuple[int, ...]] = set()
+            for shape_name, ivs in shapes:
+                for reg, root in (("low", low_root), ("high", high_root)):
+                    midis = tuple(root + iv for iv in ivs)
+                    if midis in seen:
+                        continue
+                    seen.add(midis)
+                    bank.append((f"{r_name}{q_name} {shape_name} ({reg}, root={librosa.midi_to_note(root)})",
+                                 list(midis)))
     return bank
 
 
@@ -827,10 +953,24 @@ def cmd_chord_probe(args: argparse.Namespace) -> int:
     C = np.abs(librosa.cqt(y=y, sr=sr, hop_length=hop, fmin=librosa.note_to_hz("E2"), n_bins=48, bins_per_octave=12))
     note_names_48 = [librosa.midi_to_note(40 + i) for i in range(48)]
 
+    beat_times = None
+    if getattr(args, "beat_times", None):
+        bt_data = json.loads(Path(args.beat_times).read_text(encoding="utf-8"))
+        if isinstance(bt_data, dict):
+            bt_data = bt_data.get("beat_grid", {}).get("beat_times") or bt_data.get("beat_times")
+        beat_times = [float(x) for x in bt_data] if bt_data else None
+
+    def beat_to_sec(beat_float: float) -> float:
+        # Piecewise-linear mapping via tracked beats; beat 0 = bar1 beat1.
+        if beat_times and len(beat_times) >= 4:
+            return float(np.interp(beat_float, np.arange(len(beat_times), dtype=float),
+                                   np.asarray(beat_times, dtype=float)))
+        return t0 + beat_float * beat_dur
+
     bar_vecs = []
     for b in bars:
-        s_sec = t0 + (b - 1) * bar_dur + b_from * beat_dur
-        e_sec = t0 + (b - 1) * bar_dur + b_to * beat_dur
+        s_sec = beat_to_sec((b - 1) * bpb + b_from)
+        e_sec = beat_to_sec((b - 1) * bpb + b_to)
         f0 = max(0, int(librosa.time_to_frames(s_sec, sr=sr, hop_length=hop)))
         f1 = min(C.shape[1], max(f0 + 1, int(librosa.time_to_frames(e_sec, sr=sr, hop_length=hop))))
         if f0 < C.shape[1]:
@@ -858,10 +998,32 @@ def cmd_chord_probe(args: argparse.Namespace) -> int:
                 ms = [int(x.strip()) for x in mstr.split(",") if x.strip()]
                 bank.append((f"[custom] {lbl.strip()}", ms))
 
+    # Optional bass-root prior: lock root from bass.wav pitch-class energy,
+    # then judge quality (3rd/7th/sus) on the guitar stem.
+    bass_root_pc = None
+    if getattr(args, "bass_audio", None):
+        yb, _ = load_mono(Path(args.bass_audio), sr=sr)
+        Cb = np.abs(librosa.cqt(y=yb, sr=sr, hop_length=hop, fmin=librosa.note_to_hz("E1"),
+                                n_bins=36, bins_per_octave=12))
+        b_vecs = []
+        for b in bars:
+            s_sec = beat_to_sec((b - 1) * bpb + b_from)
+            e_sec = beat_to_sec((b - 1) * bpb + b_to)
+            f0b = max(0, int(librosa.time_to_frames(s_sec, sr=sr, hop_length=hop)))
+            f1b = min(Cb.shape[1], max(f0b + 1, int(librosa.time_to_frames(e_sec, sr=sr, hop_length=hop))))
+            if f0b < Cb.shape[1]:
+                b_vecs.append(np.mean(Cb[:, f0b:f1b], axis=1))
+        if b_vecs:
+            b_avg = np.mean(b_vecs, axis=0)
+            pc_energy = np.array([np.sum(b_avg[pc::12]) for pc in range(12)])
+            bass_root_pc = int(np.argmax(pc_energy))
+
     scored = []
     for lbl, ms in bank:
-        tmpl = _harmonic_template_48(ms)
+        tmpl = _harmonic_template_48(ms, profile=getattr(args, "harmonic_profile", "clean"))
         sim = float(np.dot(avg_norm, tmpl)) * 100.0
+        if bass_root_pc is not None:
+            sim *= 1.15 if (ms[0] % 12) == bass_root_pc else 0.92
         scored.append({"chord": lbl, "midis": ms, "notes": [librosa.midi_to_note(m) for m in ms], "score_pct": round(sim, 1)})
     scored.sort(key=lambda x: x["score_pct"], reverse=True)
     top_k = scored[: int(args.top)]
@@ -874,6 +1036,8 @@ def cmd_chord_probe(args: argparse.Namespace) -> int:
         "bar1_offset_sec": t0,
         "top_pitches": top_pitches,
         "top_chords": top_k,
+        "bass_root_pc": bass_root_pc,
+        "harmonic_profile": getattr(args, "harmonic_profile", "clean"),
     }
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -898,6 +1062,8 @@ def main() -> int:
     p_sep.add_argument("--device", default="auto", choices=["auto", "cuda", "mps", "cpu"])
     p_sep.add_argument("--segment", type=float, default=7.0, help="Chunk segment length in seconds (safe for 6GB VRAM)")
     p_sep.add_argument("--no-cache", action="store_true", help="Force re-separation ignoring cache")
+    p_sep.add_argument("--backend", default="demucs", choices=["demucs", "external"],
+                       help="external = AI_GUITAR_TAB_SEPARATOR_CMD template (e.g. RoFormer), no bundled weights")
 
     p_ana = sub.add_parser("analyze", help="Separate (cached) and analyze BPM, beat grid, key, chords & structure")
     p_ana.add_argument("audio", help="Path to source song (.flac, .mp3, .wav)")
@@ -931,6 +1097,10 @@ def main() -> int:
     p_prb.add_argument("--roots", help="Optional comma-separated root filter, e.g. 'A,D,G'")
     p_prb.add_argument("--custom", help="Optional custom MIDI voicings 'Name:m1,m2,m3;Name2:...'")
     p_prb.add_argument("--top", type=int, default=10, help="Number of top candidates to print (default: 10)")
+    p_prb.add_argument("--harmonic-profile", choices=["clean", "distorted"], default="clean",
+                       help="Harmonic template profile (distorted = stronger odd harmonics)")
+    p_prb.add_argument("--bass-audio", help="Optional bass.wav for root-note prior")
+    p_prb.add_argument("--beat-times", help="JSON list or prep.json with beat_times for dynamic slicing")
     p_prb.add_argument("--json", action="store_true")
 
     args = parser.parse_args()
@@ -941,6 +1111,7 @@ def main() -> int:
             model=args.model,
             device=args.device,
             segment=args.segment,
+            backend=args.backend,
             force=args.no_cache,
         )
         print(json.dumps(manifest, ensure_ascii=False, indent=2))
