@@ -475,6 +475,54 @@ def run_external_transcriber(wav_path: Path, engine: str) -> list[dict[str, Any]
     return events
 
 
+# Per-bar quantization grids: name -> (tick offsets within a beat, penalty).
+# Penalty (x6 ms-equivalent) keeps straight bars on straight grids despite
+# onset jitter; per-beat choice overfits, per-bar choice does not.
+BAR_GRIDS: dict[str, tuple[list[int], float]] = {
+    "8th": ([0, 480], 0.0),
+    "16th": ([0, 240, 480, 720], 2.0),
+    "triplet8": ([0, 320, 640], 8.0),
+    "swing8": ([0, 640], 10.0),
+    "triplet16": ([0, 160, 320, 480, 640, 800], 14.0),
+}
+
+
+def _dur_str(spec: tuple[int, bool, int, int]) -> str:
+    d_val, d_dot, d_ent, _ = spec
+    return f"{d_val}{'t' if d_ent == 3 else ''}{'.' if d_dot else ''}"
+
+
+def _bar_positions(grid_name: str, beats_per_bar: int) -> list[int]:
+    offsets, _ = BAR_GRIDS[grid_name]
+    return sorted(b * QUARTER_TICKS + o
+                  for b in range(beats_per_bar) for o in offsets)
+
+
+def choose_bar_grid(rel_onsets_sec: list[float], pitches: list[int],
+                    beat_dur: float, beats_per_bar: int = 4) -> str:
+    """Pick the quantization grid for one bar by onset fit + complexity
+    penalty + same-pitch collision penalty (merged notes)."""
+    if not rel_onsets_sec:
+        return "16th"
+    bar_ticks = beats_per_bar * QUARTER_TICKS
+    best_name, best_cost = "16th", float("inf")
+    for name, (_, penalty) in BAR_GRIDS.items():
+        positions = _bar_positions(name, beats_per_bar) + [bar_ticks]
+        pos_sec = [t / QUARTER_TICKS * beat_dur for t in positions]
+        cost = penalty * 6.0
+        seen: set[tuple[int, int]] = set()
+        for onset, pitch in zip(rel_onsets_sec, pitches):
+            j = min(range(len(pos_sec)), key=lambda i: abs(pos_sec[i] - onset))
+            cost += abs(pos_sec[j] - onset) * 1000.0
+            key = (positions[j], pitch)
+            if key in seen:
+                cost += 200.0  # same pitch merged into one slot = lost note
+            seen.add(key)
+        if cost < best_cost:
+            best_name, best_cost = name, cost
+    return best_name
+
+
 def quantize_events_to_tab_json(
     events: list[dict[str, Any]],
     bpm: float,
@@ -492,142 +540,142 @@ def quantize_events_to_tab_json(
     max_polyphony: int = 4,
     prefer_pos: float | None = None,
     prefer_open: bool = True,
+    multi_grid: bool = False,
 ) -> dict[str, Any]:
-    """Quantize continuous-time note events to exact bar/beat grid and solve fretboard fingerings."""
+    """Quantize continuous-time note events to exact bar/beat grid and solve
+    fretboard fingerings. With ``multi_grid=True`` each bar independently
+    chooses among 8th/16th/triplet8/swing8/triplet16 grids (triplet and
+    swing bars otherwise quantize with ~24ms error and merged notes);
+    default behaviour is the fixed straight grid, unchanged."""
     beat_dur = 60.0 / bpm
-    slot_dur = beat_dur / grid_subdiv
-    slots_per_bar = beats_per_bar * grid_subdiv
-    ticks_per_slot = QUARTER_TICKS // grid_subdiv
+    bar_dur = beat_dur * beats_per_bar
+    bar_ticks = beats_per_bar * QUARTER_TICKS
+    default_grid = "16th" if grid_subdiv >= 4 else "8th"
+    n_bars = max(1, int(np.ceil((total_duration_sec - offset_sec) / bar_dur)))
 
-    # Filter events within [offset_sec - 0.5*slot_dur, total_duration_sec]
-    n_bars = max(1, int(np.ceil((total_duration_sec - offset_sec) / (beat_dur * beats_per_bar))))
-    total_slots = n_bars * slots_per_bar
+    # Choose a grid per bar (multi_grid) or use the fixed grid everywhere.
+    bar_grids: list[str] = []
+    for bar_idx in range(n_bars):
+        if not multi_grid:
+            bar_grids.append(default_grid)
+            continue
+        lo = offset_sec + bar_idx * bar_dur - 0.06
+        hi = offset_sec + (bar_idx + 1) * bar_dur - 0.06
+        here = [e for e in events if lo <= e["start"] < hi]
+        bar_grids.append(choose_bar_grid(
+            [e["start"] - (offset_sec + bar_idx * bar_dur) for e in here],
+            [e["pitch"] for e in here], beat_dur, beats_per_bar))
 
-    # Bucket notes into quantized onset slots
-    slot_buckets: dict[int, list[dict[str, Any]]] = {}
+    # Bucket notes into (bar, tick-in-bar) onset positions.
+    buckets: dict[tuple[int, int], list[dict[str, Any]]] = {}
     for ev in events:
         rel_t = ev["start"] - offset_sec
-        if rel_t < -0.5 * slot_dur:
+        if rel_t < -0.5 * (beat_dur / grid_subdiv):
             continue
-        slot_idx = int(round(rel_t / slot_dur))
-        if 0 <= slot_idx < total_slots:
-            slot_buckets.setdefault(slot_idx, []).append(ev)
+        bar_idx = int(rel_t // bar_dur)
+        if bar_idx < 0:
+            bar_idx = 0
+        if bar_idx >= n_bars:
+            continue
+        positions = _bar_positions(bar_grids[bar_idx], beats_per_bar) + [bar_ticks]
+        rel_in_bar = rel_t - bar_idx * bar_dur
+        tick = min(positions,
+                   key=lambda t: abs(t / QUARTER_TICKS * beat_dur - rel_in_bar))
+        if tick >= bar_ticks:  # snapped across the barline
+            bar_idx, tick = bar_idx + 1, 0
+            if bar_idx >= n_bars:
+                continue
+        buckets.setdefault((bar_idx, tick), []).append(ev)
 
-    # Deduplicate same pitch inside same slot and cap polyphony by amplitude
+    # Deduplicate same pitch inside same position, cap polyphony by amp.
+    ordered = sorted(buckets.keys())
+    clean_buckets: dict[tuple[int, int], list[dict[str, Any]]] = {}
     slot_events: list[dict[str, Any]] = []
-    slot_indices_ordered: list[int] = sorted(slot_buckets.keys())
-    clean_buckets: dict[int, list[dict[str, Any]]] = {}
-    for si in slot_indices_ordered:
+    for pos in ordered:
         by_pitch: dict[int, dict[str, Any]] = {}
-        for ev in slot_buckets[si]:
-            p = ev["pitch"]
-            if p not in by_pitch or ev["amp"] > by_pitch[p]["amp"]:
-                by_pitch[p] = ev
-        chosen = sorted(by_pitch.values(), key=lambda x: x["amp"], reverse=True)[:max_polyphony]
+        for ev in buckets[pos]:
+            if ev["pitch"] not in by_pitch or ev["amp"] > by_pitch[ev["pitch"]]["amp"]:
+                by_pitch[ev["pitch"]] = ev
+        chosen = sorted(by_pitch.values(), key=lambda x: x["amp"],
+                        reverse=True)[:max_polyphony]
         chosen.sort(key=lambda x: x["pitch"])
-        clean_buckets[si] = chosen
+        clean_buckets[pos] = chosen
         slot_events.append({
             "pitches": [c["pitch"] for c in chosen],
-            "beat_pos": si / float(grid_subdiv),
+            "beat_pos": pos[0] * beats_per_bar + pos[1] / QUARTER_TICKS,
         })
 
-    # Solve playable string/fret fingerings across the whole timeline in one Viterbi pass!
     solved_sf = solve_fingering(
-        slot_events,
-        tuning=tuning,
-        capo=capo,
-        prefer_pos=prefer_pos,
-        prefer_open=prefer_open,
-    )
+        slot_events, tuning=tuning, capo=capo,
+        prefer_pos=prefer_pos, prefer_open=prefer_open)
     open_pitches = resolve_tuning(tuning, capo=capo)
-    slot_to_sf: dict[int, list[tuple[int, int]]] = dict(zip(slot_indices_ordered, solved_sf))
+    pos_to_sf = dict(zip(ordered, solved_sf))
 
-    # Build bar-by-bar GP5 beats using exact duration decomposition
     measures: list[dict[str, Any]] = []
     for bar_idx in range(n_bars):
-        bar_slot_start = bar_idx * slots_per_bar
-        bar_slot_end = bar_slot_start + slots_per_bar
-        active_in_bar = [s for s in slot_indices_ordered if bar_slot_start <= s < bar_slot_end]
-
+        active = [tick for (b, tick) in ordered if b == bar_idx]
+        offsets, _ = BAR_GRIDS[bar_grids[bar_idx]]
+        step_ticks = min([o2 - o1 for o1, o2 in zip(offsets, offsets[1:])]
+                         + [QUARTER_TICKS - offsets[-1]])
         beats: list[dict[str, Any]] = []
-        cursor = bar_slot_start
-
-        for idx_in_bar, s_pos in enumerate(active_in_bar):
-            # Leading rest if cursor < s_pos
-            if s_pos > cursor:
-                gap_ticks = (s_pos - cursor) * ticks_per_slot
-                for d_val, d_dot, d_ent, d_tim in decompose_ticks_to_durations(gap_ticks):
-                    d_str = f"{d_val}{'.' if d_dot else ''}"
-                    beats.append({"d": d_str})
-                cursor = s_pos
-
-            # Determine note span until next onset in bar or end of bar, bounded by audio note duration
-            next_bound = active_in_bar[idx_in_bar + 1] if (idx_in_bar + 1 < len(active_in_bar)) else bar_slot_end
-            evs_here = clean_buckets[s_pos]
-            max_dur_slots = max(1, int(round(max(e["dur"] for e in evs_here) / slot_dur)))
-            span_slots = min(next_bound - s_pos, max(1, max_dur_slots))
-            span_ticks = span_slots * ticks_per_slot
-
+        cursor = 0
+        for idx_in_bar, tick in enumerate(active):
+            if tick > cursor:
+                for spec in decompose_ticks_to_durations(tick - cursor):
+                    beats.append({"d": _dur_str(spec)})
+                cursor = tick
+            next_bound = (active[idx_in_bar + 1]
+                          if idx_in_bar + 1 < len(active) else bar_ticks)
+            evs_here = clean_buckets[(bar_idx, tick)]
+            dur_ticks_est = int(round(
+                max(e["dur"] for e in evs_here) / beat_dur * QUARTER_TICKS
+                / step_ticks)) * step_ticks
+            span_ticks = min(next_bound - tick, max(step_ticks, dur_ticks_est))
             dur_parts = decompose_ticks_to_durations(span_ticks)
             if not dur_parts:
                 continue
-
-            sf_list = slot_to_sf.get(s_pos, [])
-            # Map pitch -> bend / velocity metadata
+            sf_list = pos_to_sf.get((bar_idx, tick), [])
             pitch_meta = {e["pitch"]: e for e in evs_here}
             notes_payload = []
             avg_amp = float(np.mean([e["amp"] for e in evs_here])) if evs_here else 0.7
             vel = int(np.clip(round(65 + avg_amp * 55), 55, 118))
-
             for st_num, fret in sf_list:
-                p = open_pitches[st_num - 1] + fret
-                meta = pitch_meta.get(p, {})
-                flags = []
+                meta = pitch_meta.get(open_pitches[st_num - 1] + fret, {})
                 bend_s = float(meta.get("bend_semis", 0.0))
-                if bend_s >= 1.6:
-                    flags.append("b1")
-                elif bend_s >= 0.75:
-                    flags.append("b0.5")
-                if flags:
-                    notes_payload.append([st_num, fret, ",".join(flags)])
-                else:
-                    notes_payload.append([st_num, fret])
-
-            # First part gets the attack; subsequent decomposed parts get tied notes!
-            for p_i, (d_val, d_dot, d_ent, d_tim) in enumerate(dur_parts):
-                d_str = f"{d_val}{'.' if d_dot else ''}"
+                flags = ["b1"] if bend_s >= 1.6 else ["b0.5"] if bend_s >= 0.75 else []
+                notes_payload.append([st_num, fret, ",".join(flags)] if flags
+                                     else [st_num, fret])
+            for p_i, spec in enumerate(dur_parts):
                 if p_i == 0:
-                    b_obj: dict[str, Any] = {"d": d_str, "n": notes_payload, "v": vel}
+                    beats.append({"d": _dur_str(spec), "n": notes_payload, "v": vel})
                 else:
-                    tied_notes = [[n[0], n[1], "t"] for n in notes_payload]
-                    b_obj = {"d": d_str, "n": tied_notes, "v": vel}
-                beats.append(b_obj)
-
-            cursor = s_pos + span_slots
-
-        # Trailing rest to fill bar
-        if cursor < bar_slot_end:
-            rem_ticks = (bar_slot_end - cursor) * ticks_per_slot
-            for d_val, d_dot, d_ent, d_tim in decompose_ticks_to_durations(rem_ticks):
-                d_str = f"{d_val}{'.' if d_dot else ''}"
-                beats.append({"d": d_str})
-
+                    beats.append({"d": _dur_str(spec),
+                                  "n": [[n[0], n[1], "t"] for n in notes_payload],
+                                  "v": vel})
+            cursor = tick + span_ticks
+        if cursor < bar_ticks:
+            for spec in decompose_ticks_to_durations(bar_ticks - cursor):
+                beats.append({"d": _dur_str(spec)})
         bar_confs = [float(e.get("confidence", e.get("amp", 0.7)))
-                     for s_ in active_in_bar for e in clean_buckets[s_]]
+                     for tick in active for e in clean_buckets[(bar_idx, tick)]]
         measure_obj: dict[str, Any] = {"beats": beats}
+        if multi_grid:
+            measure_obj["grid"] = bar_grids[bar_idx]
         if bar_confs:
             measure_obj["confidence"] = round(float(np.mean(bar_confs)), 3)
             if measure_obj["confidence"] < 0.55:
                 measure_obj["uncertain"] = True
         measures.append(measure_obj)
 
+    grid_note = ("multi-grid per bar" if multi_grid
+                 else f"grid=1/{grid_subdiv * 4}")
     return {
         "title": title,
         "artist": artist,
         "tempo": int(round(bpm)),
         "time_signature": f"{beats_per_bar}/4",
         "key": key_str,
-        "notes": f"Auto-transcribed draft (BPM={bpm:.2f}, offset={offset_sec:.3f}s, grid=1/{grid_subdiv*4}). Review & refine before final export.",
+        "notes": f"Auto-transcribed draft (BPM={bpm:.2f}, offset={offset_sec:.3f}s, {grid_note}). Review & refine before final export.",
         "tracks": [
             {
                 "name": track_name,
@@ -641,7 +689,6 @@ def quantize_events_to_tab_json(
         ],
     }
 
-
 def main() -> int:
     parser = argparse.ArgumentParser(description="Basic Pitch ONNX + TorchCREPE guitar/bass transcriber -> draft.tab.json")
     parser.add_argument("audio", help="Path to isolated guitar.wav (or bass.wav / song audio)")
@@ -651,6 +698,8 @@ def main() -> int:
     parser.add_argument("--offset", type=float, help="First downbeat timestamp in seconds (overrides prep-json)")
     parser.add_argument("--beats-per-bar", type=int, default=4)
     parser.add_argument("--grid", type=int, default=16, choices=[8, 16], help="Quantization grid: 8 (8th) or 16 (16th, default)")
+    parser.add_argument("--multi-grid", action="store_true",
+                        help="Per-bar grid choice among 8th/16th/triplet/swing (default off: fixed straight grid)")
     parser.add_argument("--start", help="Optional slice start (sec or mm:ss)")
     parser.add_argument("--end", help="Optional slice end (sec or mm:ss)")
     parser.add_argument("--mix-other", help="Optional secondary stem (e.g. other.wav) to blend in")
@@ -828,6 +877,7 @@ def main() -> int:
         max_polyphony=args.max_poly,
         prefer_pos=args.prefer_pos,
         prefer_open=not args.no_open,
+        multi_grid=args.multi_grid,
     )
 
     out_p = Path(args.out)

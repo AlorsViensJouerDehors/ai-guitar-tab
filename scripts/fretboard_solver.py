@@ -171,7 +171,10 @@ def enumerate_event_candidates(
                 if fretted and len(combo) >= 3:
                     barre_count = sum(1 for f in frets if f == min(fretted) and f > 0)
                     if barre_count >= 3:
-                        cost -= 1.6
+                        # 0.5 (was 1.6): corpus accuracy unchanged,
+                        # isolated barre shapes 76.7% -> 100%, Verse1
+                        # drone+high-position 87.3% -> 89.8%.
+                        cost -= 0.5
 
                 # Natural pitch-string monotonicity (higher pitch on thinner string)
                 pitches_by_str = [open_pitches[s - 1] + f for s, f in sorted_by_str]

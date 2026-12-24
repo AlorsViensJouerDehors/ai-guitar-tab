@@ -156,33 +156,58 @@ def duration_to_str(dur: gp.Duration) -> str:
 
 
 def decompose_ticks_to_durations(ticks: int) -> list[tuple[int, bool, int, int]]:
-    """Decompose an arbitrary positive tick count into legal GP5 durations (longest first)."""
-    catalog = [
-        (duration_ticks(1, False), (1, False, 1, 1)),
-        (duration_ticks(2, True), (2, True, 1, 1)),
-        (duration_ticks(2, False), (2, False, 1, 1)),
-        (duration_ticks(4, True), (4, True, 1, 1)),
-        (duration_ticks(4, False), (4, False, 1, 1)),
-        (duration_ticks(8, True), (8, True, 1, 1)),
-        (duration_ticks(8, False), (8, False, 1, 1)),
-        (duration_ticks(16, True), (16, True, 1, 1)),
-        (duration_ticks(16, False), (16, False, 1, 1)),
-        (duration_ticks(32, False), (32, False, 1, 1)),
-    ]
-    out: list[tuple[int, bool, int, int]] = []
-    rem = int(ticks)
-    while rem >= 110:  # >= ~32nd note
-        placed = False
-        for t_len, spec in catalog:
-            if t_len <= rem + 5:
-                out.append(spec)
-                rem -= t_len
-                placed = True
-                break
-        if not placed:
-            break
-    return out
+    """Decompose a tick count into legal GP5 durations, exact total.
 
+    Catalog includes triplet durations (4t=640, 8t=320, 16t=160 ticks at
+    QUARTER=960); without them triplet spans shrank (8t decomposed to a
+    16th, losing 80 ticks). Dynamic programming minimises (piece count,
+    triplet count), so plain durations win whenever they tile exactly.
+    Remainders below a 32nd (120 ticks) are dropped, as before.
+    """
+    catalog = [
+        (duration_ticks(1), (1, False, 1, 1)),
+        (duration_ticks(2, True), (2, True, 1, 1)),
+        (duration_ticks(2), (2, False, 1, 1)),
+        (duration_ticks(4, True), (4, True, 1, 1)),
+        (duration_ticks(4), (4, False, 1, 1)),
+        (duration_ticks(8, True), (8, True, 1, 1)),
+        (duration_ticks(4, False, 3, 2), (4, False, 3, 2)),
+        (duration_ticks(8), (8, False, 1, 1)),
+        (duration_ticks(16, True), (16, True, 1, 1)),
+        (duration_ticks(8, False, 3, 2), (8, False, 3, 2)),
+        (duration_ticks(16), (16, False, 1, 1)),
+        (duration_ticks(16, False, 3, 2), (16, False, 3, 2)),
+        (duration_ticks(32), (32, False, 1, 1)),
+    ]
+    total = int(ticks)
+    if total < 110:  # below ~32nd note
+        return []
+    # DP over multiples of 40 ticks (every catalog entry is one).
+    unit = 40
+    n = total // unit
+    INF = (10 ** 9, 10 ** 9)
+    best: list[tuple[int, int]] = [INF] * (n + 1)
+    choice: list[int] = [-1] * (n + 1)
+    best[0] = (0, 0)
+    for i in range(1, n + 1):
+        for ci, (t_len, spec) in enumerate(catalog):
+            step = t_len // unit
+            if step <= i and best[i - step] != INF:
+                cand = (best[i - step][0] + 1,
+                        best[i - step][1] + (1 if spec[2] == 3 else 0))
+                if cand < best[i]:
+                    best[i] = cand
+                    choice[i] = ci
+    # Largest exactly-tileable total <= requested (drops <32nd residue).
+    target = n
+    while target > 0 and best[target] == INF:
+        target -= 1
+    out: list[tuple[int, bool, int, int]] = []
+    while target > 0:
+        ci = choice[target]
+        out.append(catalog[ci][1])
+        target -= catalog[ci][0] // unit
+    return out
 
 def parse_time_sig(ts_str: str) -> tuple[int, int]:
     parts = str(ts_str).strip().split("/")

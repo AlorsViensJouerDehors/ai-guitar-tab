@@ -46,6 +46,8 @@ def main() -> int:
     parser.add_argument("--capo", type=int, default=0)
     parser.add_argument("--instrument", default="electric_clean")
     parser.add_argument("--grid", type=int, default=16, choices=[8, 16])
+    parser.add_argument("--multi-grid", action="store_true",
+                        help="Per-bar triplet/swing-aware quantization grid choice")
     parser.add_argument("--prefer-pos", type=float, help="Target fret position bias (e.g. 5 or 7)")
     parser.add_argument("--mix-other-gain", type=float, default=0.0, help="Blend other.wav into guitar.wav (e.g. 0.4) if lead guitar leaked")
     parser.add_argument("--onset-th", type=float, default=0.50)
@@ -99,6 +101,7 @@ def main() -> int:
         "--prep-json", str(prep_json),
         "--beats-per-bar", str(args.beats_per_bar),
         "--grid", str(args.grid),
+        *(["--multi-grid"] if args.multi_grid else []),
         "--tuning", args.tuning,
         "--capo", str(args.capo),
         "--instrument", args.instrument,
