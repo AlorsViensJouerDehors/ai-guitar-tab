@@ -114,16 +114,17 @@ class TestSeparateCacheSubset(unittest.TestCase):
 class TestWorkspaceRoot(unittest.TestCase):
     def test_not_cwd(self):
         with mock.patch.dict("os.environ", {}, clear=True):
+            expected = Path("/some/project").resolve()
             root = ap.resolve_workspace_root(Path("/some/project"))
-            self.assertEqual(root, Path("/some/project"))
+            self.assertEqual(root, expected)
             root2 = gp_tool.resolve_workspace_root(Path("/some/project"))
-            self.assertEqual(root2, Path("/some/project"))
+            self.assertEqual(root2, expected)
 
     def test_env_override(self):
         with mock.patch.dict("os.environ",
                              {"AI_GUITAR_TAB_WORKSPACE": "/tmp/ws"}):
             self.assertEqual(ap.resolve_workspace_root(Path("/x")),
-                             Path("/tmp/ws"))
+                             Path("/tmp/ws").resolve())
 
 
 class TestPrepCache(unittest.TestCase):
