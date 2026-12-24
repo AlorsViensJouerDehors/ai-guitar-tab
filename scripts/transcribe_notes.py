@@ -611,8 +611,10 @@ def run_external_transcriber(wav_path: Path, engine: str,
                              timeout_sec: float = 1800.0) -> list[dict[str, Any]]:
     """Optional external transcription backend (protocol v1).
 
-    engine='external'|'guitab'|'muscriptor' all run the user-configured
-    AI_GUITAR_TAB_TRANSCRIBER_CMD template ({input} {output}, no shell)
+    engine='external'|'guitab'|'muscriptor'|'harmonica' all run a
+    user-configured wrapper template ({input} {output}, no shell;
+    AI_GUITAR_TAB_<ENGINE>_CMD, generic AI_GUITAR_TAB_TRANSCRIBER_CMD
+    as fallback)
     and validate/normalise its notes JSON via external_backend. This
     project never imports external backend code and never bundles or
     downloads weights: MuScriptor (CC BY-NC, gated) and guitab
@@ -622,7 +624,7 @@ def run_external_transcriber(wav_path: Path, engine: str,
     string/fret/instrument/technique fields are preserved (see
     quantize_events_to_tab_json for how string/fret constrains fingering).
     """
-    if engine not in ("external", "guitab", "muscriptor"):
+    if engine not in eb.TRANSCRIBE_BACKENDS:
         raise eb.BackendError(f"unknown external engine {engine!r}")
     pf = eb.preflight(engine, weights_path=weights_path)
     if not pf.ok:
@@ -913,14 +915,24 @@ def main() -> int:
                         help="TorchCREPE model size: tiny|full only (torchcrepe has no small/medium/large; "
                              "full is ~20x tiny on CPU, ~6x realtime — prefer tiny/swift-f0, full for solo segments)")
     parser.add_argument("--engine", default="basic-pitch",
-                        choices=["basic-pitch", "muscriptor", "guitab", "external"],
-                        help="Transcription backend (muscriptor/guitab/external are user-installed "
-                             "wrappers via AI_GUITAR_TAB_TRANSCRIBER_CMD protocol v1; "
-                             "no bundled weights/code, nothing is downloaded)")
+                        choices=["basic-pitch", "harmonica", "muscriptor", "guitab", "external"],
+                        help="Transcription backend, default basic-pitch. harmonica "
+                             "(opt-in, strongest on the 2026-12-25 true-GT benchmark "
+                             "with --channel both; --model-size medium|large) and "
+                             "muscriptor/guitab/external are user-installed wrappers "
+                             "via AI_GUITAR_TAB_<ENGINE>_CMD protocol v1; no bundled "
+                             "weights/code, nothing is downloaded")
     parser.add_argument("--weights", help="External backend weights path (existence-checked at "
                                            "preflight and recorded in summary; never downloaded)")
-    parser.add_argument("--model-size", help="External backend model size label (e.g. small/medium/large; "
-                                              "recorded in summary only)")
+    parser.add_argument("--model-size", help="External backend model size (harmonica: medium "
+                                              "default | large, validated at preflight; other "
+                                              "backends: recorded in summary only)")
+    parser.add_argument("--vote", action="store_true",
+                        help="2-of-3 vote fusion across basic-pitch + harmonica + external "
+                             "wrappers (AI_GUITAR_TAB_HARMONICA_CMD and "
+                             "AI_GUITAR_TAB_EXTERNAL_CMD must both be set; default off). "
+                             "Only fusion with cross-song stable gain on the 2026-12-25 "
+                             "benchmark; --engine is ignored for the vote sources")
     parser.add_argument("--backend-instrument",
                         help="Keep only this instrument from multi-instrument backend output "
                              "(default: guitar for muscriptor, no filter otherwise)")
@@ -942,10 +954,16 @@ def main() -> int:
     # guidance, not after minutes of Demucs in the pipeline.
     backend_instrument = args.backend_instrument or (
         "guitar" if args.engine == "muscriptor" else None)
-    if args.engine != "basic-pitch":
-        pf = eb.preflight(args.engine, weights_path=args.weights)
+    model_size = args.model_size or (
+        "medium" if args.engine == "harmonica" or args.vote else None)
+    preflight_engines = (["harmonica", "external"] if args.vote
+                         else [args.engine] if args.engine != "basic-pitch"
+                         else [])
+    for eng in preflight_engines:
+        pf = eb.preflight(eng, weights_path=args.weights,
+                          model_size=model_size if eng == "harmonica" else None)
         if not pf.ok:
-            print(f"[transcribe] backend preflight failed: "
+            print(f"[transcribe] backend preflight failed ({eng}): "
                   f"{'; '.join(pf.problems)}\n{pf.guidance}", file=sys.stderr)
             return 2
 
@@ -1040,11 +1058,13 @@ def main() -> int:
     min_freq = float(librosa.midi_to_hz(min_midi))
     max_freq = float(librosa.midi_to_hz(max_midi))
 
-    def transcribe_signal(sig: np.ndarray) -> list[dict[str, Any]]:
+    def transcribe_signal(sig: np.ndarray,
+                          engine: str | None = None) -> list[dict[str, Any]]:
+        engine = engine or args.engine
         with tempfile.TemporaryDirectory(prefix="gtab_bp_") as tmp:
             wav_tmp = Path(tmp) / "input.wav"
             sf.write(str(wav_tmp), sig, sr, subtype="PCM_16")
-            if args.engine == "basic-pitch":
+            if engine == "basic-pitch":
                 raw = run_basic_pitch_onnx(
                     wav_tmp,
                     onset_threshold=args.onset_th,
@@ -1055,7 +1075,7 @@ def main() -> int:
                 )
             else:
                 raw = run_external_transcriber(
-                    wav_tmp, args.engine, weights_path=args.weights,
+                    wav_tmp, engine, weights_path=args.weights,
                     instrument_filter=backend_instrument,
                     timeout_sec=args.external_timeout)
         if detune_time_scale != 1.0:
@@ -1067,21 +1087,43 @@ def main() -> int:
         events = suppress_overtone_ghosts(raw, min_amp=args.min_amp)
         for e in events:
             e.setdefault("confidence", round(float(e.get("amp", 0.7)), 3))
-            e.setdefault("sources", [args.engine])
+            e.setdefault("sources", [engine])
         return events
 
-    per_channel = {name: transcribe_signal(sig)
-                   for name, sig in channel_signals.items()}
-    raw_events = [e for evs in per_channel.values() for e in evs]
+    def transcribe_engine(engine: str) -> list[dict[str, Any]]:
+        """One engine over all channel signals; L-union-R when both."""
+        per = {name: transcribe_signal(sig, engine)
+               for name, sig in channel_signals.items()}
+        if channel_mode == "both":
+            return merge_channel_events(per["left"], per["right"])
+        return next(iter(per.values()))
+
     dual_gate = None
-    if channel_mode == "both":
-        cleaned = merge_channel_events(per_channel["left"], per_channel["right"])
-        dual_gate = dual_guitar_gate(per_channel["left"], per_channel["right"],
-                                     bpm=float(bpm), offset_sec=rel_offset,
-                                     beats_per_bar=args.beats_per_bar,
-                                     stereo_windows=stereo_windows)
+    if args.vote:
+        # 2-of-3 vote: basic-pitch + harmonica + external (benchmark
+        # 2026-12-25; union/intersection generally lost). Each source
+        # already includes the L-union-R merge when --channel both.
+        vote_sources = {eng: transcribe_engine(eng)
+                        for eng in ("basic-pitch", "harmonica", "external")}
+        raw_events = [e for evs in vote_sources.values() for e in evs]
+        cleaned = eb.vote_events(vote_sources, min_votes=2)
+        print(f"[transcribe] vote 2-of-3: "
+              + ", ".join(f"{k}={len(v)}" for k, v in vote_sources.items())
+              + f" -> {len(cleaned)} notes", file=sys.stderr)
     else:
-        cleaned = next(iter(per_channel.values()))
+        per_channel = {name: transcribe_signal(sig)
+                       for name, sig in channel_signals.items()}
+        raw_events = [e for evs in per_channel.values() for e in evs]
+        if channel_mode == "both":
+            cleaned = merge_channel_events(per_channel["left"],
+                                           per_channel["right"])
+            dual_gate = dual_guitar_gate(
+                per_channel["left"], per_channel["right"],
+                bpm=float(bpm), offset_sec=rel_offset,
+                beats_per_bar=args.beats_per_bar,
+                stereo_windows=stereo_windows)
+        else:
+            cleaned = next(iter(per_channel.values()))
 
     crepe_rep = None
     if args.crepe or args.f0:
@@ -1159,10 +1201,14 @@ def main() -> int:
         "channel_mode": channel_mode,
         "engine": args.engine,
     }
+    if args.vote:
+        summary["vote"] = {"sources": ["basic-pitch", "harmonica",
+                                       "external"],
+                           "min_votes": 2, "model_size": model_size}
     if args.engine != "basic-pitch":
         summary["backend"] = {"protocol": eb.PROTOCOL_VERSION,
                               "weights": args.weights,
-                              "model_size": args.model_size,
+                              "model_size": model_size,
                               "instrument_filter": backend_instrument}
     if args.detune_cents:
         summary["detune_cents_corrected"] = args.detune_cents

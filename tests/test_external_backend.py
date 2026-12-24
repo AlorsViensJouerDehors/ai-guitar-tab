@@ -177,3 +177,70 @@ class TestBeatCheckpointAndStrict(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestHarmonicaAndVote(unittest.TestCase):
+    def test_harmonica_registry_and_licence_guidance(self):
+        info = eb.BACKENDS["harmonica"]
+        self.assertFalse(info.weights_bundled)
+        pf = eb.preflight("harmonica", env={})
+        self.assertFalse(pf.ok)
+        self.assertIn("AI_GUITAR_TAB_HARMONICA_CMD", pf.problems[0])
+        self.assertIn("non-commercial", pf.guidance)
+        self.assertIn("never bundles", pf.guidance)
+        # generic template still accepted as fallback
+        pf = eb.preflight("harmonica", env={
+            "AI_GUITAR_TAB_TRANSCRIBER_CMD": "x {input} {output}"})
+        self.assertTrue(pf.ok)
+
+    def test_harmonica_model_size_validation(self):
+        env = {"AI_GUITAR_TAB_HARMONICA_CMD": "x {input} {output}"}
+        self.assertTrue(eb.preflight("harmonica", env=env,
+                                     model_size="medium").ok)
+        self.assertTrue(eb.preflight("harmonica", env=env,
+                                     model_size="large").ok)
+        pf = eb.preflight("harmonica", env=env, model_size="small")
+        self.assertFalse(pf.ok)
+        self.assertIn("medium", pf.problems[0])
+
+    def test_per_backend_cmd_env_var(self):
+        # --vote needs distinct wrappers side by side
+        env = {"AI_GUITAR_TAB_HARMONICA_CMD": "h {input} {output}",
+               "AI_GUITAR_TAB_EXTERNAL_CMD": "e {input} {output}",
+               "AI_GUITAR_TAB_TRANSCRIBER_CMD": "g {input} {output}"}
+        self.assertEqual(eb.resolve_cmd_template("harmonica", env)[0],
+                         "h {input} {output}")
+        self.assertEqual(eb.resolve_cmd_template("external", env)[0],
+                         "e {input} {output}")
+        self.assertEqual(eb.resolve_cmd_template("guitab", env)[0],
+                         "g {input} {output}")  # generic fallback
+
+    def test_harmonica_mock_end_to_end(self):
+        with tempfile.TemporaryDirectory() as td:
+            wav = Path(td) / "a.wav"
+            make_wav(wav)
+            env = {"AI_GUITAR_TAB_HARMONICA_CMD":
+                   f"{sys.executable} {SCRIPTS}/mock_external_backend.py "
+                   "{input} {output}"}
+            evs = eb.run_transcriber_cmd(wav, backend="harmonica", env=env)
+            self.assertEqual(len(evs), 8)
+            self.assertEqual(evs[0]["sources"], ["harmonica"])
+
+    def test_vote_two_of_three(self):
+        def ev(start, pitch, conf=0.8):
+            return {"start": start, "end": start + 0.4, "dur": 0.4,
+                    "pitch": pitch, "amp": conf, "confidence": conf,
+                    "bend_semis": 0.0}
+        sources = {
+            "basic-pitch": [ev(0.0, 64), ev(1.0, 45)],
+            "harmonica": [ev(0.03, 64), ev(2.0, 50)],
+            "external": [ev(0.01, 64), ev(1.02, 45)],
+        }
+        out = eb.vote_events(sources, min_votes=2)
+        # 64 backed by all three, 45 by two, 50 by one -> dropped
+        self.assertEqual([e["pitch"] for e in out], [64, 45])
+        self.assertEqual(out[0]["votes"], 3)
+        self.assertEqual(out[1]["sources"], ["basic-pitch", "external"])
+        # same source twice in a cluster must not self-vote
+        dup = {"a": [ev(0.0, 64), ev(0.02, 64)], "b": [ev(5.0, 40)]}
+        self.assertEqual(eb.vote_events(dup, min_votes=2), [])

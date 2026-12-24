@@ -91,6 +91,27 @@ BACKENDS: dict[str, BackendInfo] = {
             "(plus rotary-embedding-torch/einops/ml-collections/beartype if missing). "
             "Set AI_GUITAR_TAB_ROFORMER_DIR to reuse a custom local model directory."
         )),
+    "harmonica": BackendInfo(
+        "harmonica", "transcribe",
+        "no licence granted by upstream (unofficial reproduction)",
+        "no licence granted; trained on multiple non-commercial corpora",
+        guidance=(
+            "Harmonica (harmonica-amt on PyPI, z-huang/harmonica) is an "
+            "unofficial reproduction of Ou et al. with NO licence granted "
+            "for code or weights, and its training corpora include "
+            "non-commercial datasets. Treat it as personal, non-commercial "
+            "use only at your own risk; do not redistribute the weights or "
+            "use its output commercially without your own legal review. "
+            "Install/download it yourself (pip install harmonica-amt); "
+            "this project never bundles or downloads it. Wrap your install "
+            "via AI_GUITAR_TAB_HARMONICA_CMD (or the generic "
+            "AI_GUITAR_TAB_TRANSCRIBER_CMD) emitting protocol-v1 notes "
+            "JSON. Benchmark (2026-12-25, four true-GT songs, F1@110): "
+            "medium with --channel both (L-union-R) macro .551 was the "
+            "strongest single engine; large wins only on distortion walls "
+            "(Teen Spirit Chorus .808). --model-size medium (default) or "
+            "large records which tier your wrapper runs."
+        )),
     "external": BackendInfo(
         "external", "transcribe", "user-supplied", "user-supplied",
         guidance=(
@@ -214,9 +235,33 @@ def validate_beat_checkpoint(checkpoint: str) -> str | None:
             "(download it yourself for offline use; see guidance)")
 
 
+TRANSCRIBE_BACKENDS = ("muscriptor", "guitab", "harmonica", "external")
+HARMONICA_MODEL_SIZES = ("medium", "large")
+
+
+def cmd_env_var(backend: str) -> str:
+    """Per-backend wrapper env var, e.g. AI_GUITAR_TAB_HARMONICA_CMD.
+    Lets --vote run several wrappers side by side; the generic
+    AI_GUITAR_TAB_TRANSCRIBER_CMD remains the fallback for any backend."""
+    return f"AI_GUITAR_TAB_{backend.upper().replace('-', '_')}_CMD"
+
+
+def resolve_cmd_template(backend: str,
+                         env: dict[str, str]) -> tuple[str, str]:
+    """(template, env var it came from); ('', specific var) if unset."""
+    specific = cmd_env_var(backend)
+    if env.get(specific):
+        return env[specific], specific
+    if env.get("AI_GUITAR_TAB_TRANSCRIBER_CMD"):
+        return env["AI_GUITAR_TAB_TRANSCRIBER_CMD"], \
+            "AI_GUITAR_TAB_TRANSCRIBER_CMD"
+    return "", specific
+
+
 def preflight(backend: str, *, env: dict[str, str] | None = None,
               weights_path: str | None = None,
-              beat_checkpoint: str | None = None) -> Preflight:
+              beat_checkpoint: str | None = None,
+              model_size: str | None = None) -> Preflight:
     """Cheap checks runnable BEFORE separation. Never imports external code,
     never downloads anything."""
     env = os.environ if env is None else env
@@ -225,13 +270,19 @@ def preflight(backend: str, *, env: dict[str, str] | None = None,
     if info is None:
         problems.append(f"unknown backend {backend!r} (known: {sorted(BACKENDS)})")
         return Preflight(False, problems)
-    if backend in ("muscriptor", "guitab", "external"):
-        tmpl = env.get("AI_GUITAR_TAB_TRANSCRIBER_CMD", "")
+    if backend in TRANSCRIBE_BACKENDS:
+        tmpl, var = resolve_cmd_template(backend, env)
         if not tmpl:
-            problems.append("AI_GUITAR_TAB_TRANSCRIBER_CMD is not set "
-                            "(template with {input} {output})")
+            problems.append(f"{var} is not set (template with "
+                            "{input} {output}; generic "
+                            "AI_GUITAR_TAB_TRANSCRIBER_CMD also accepted)")
         elif "{input}" not in tmpl or "{output}" not in tmpl:
-            problems.append("AI_GUITAR_TAB_TRANSCRIBER_CMD must contain {input} and {output}")
+            problems.append(f"{var} must contain {{input}} and {{output}}")
+    if backend == "harmonica" and model_size is not None \
+            and model_size not in HARMONICA_MODEL_SIZES:
+        problems.append(f"unknown harmonica --model-size {model_size!r}: "
+                        f"expected {' or '.join(HARMONICA_MODEL_SIZES)} "
+                        "(medium default, large for distortion walls)")
     if backend == "beat-this" and beat_checkpoint is not None:
         problem = validate_beat_checkpoint(beat_checkpoint)
         if problem:
@@ -250,7 +301,7 @@ def run_transcriber_cmd(wav_path: Path, *, backend: str = "external",
     pf = preflight(backend, env=env)
     if not pf.ok:
         raise BackendError("; ".join(pf.problems) + "\n" + pf.guidance)
-    tmpl = env["AI_GUITAR_TAB_TRANSCRIBER_CMD"]
+    tmpl, _var = resolve_cmd_template(backend, env)
     with tempfile.TemporaryDirectory(prefix="gtab_ext_") as tmp:
         out_json = Path(tmp) / "notes.json"
         res = run_template_cmd(
@@ -278,8 +329,8 @@ def run_template_cmd(tmpl: str, placeholders: dict[str, str], *,
         raise BackendError(
             f"{label} command template must contain "
             + " ".join("{" + k + "}" for k in missing))
-    is_win = os.name == "nt"
     argv = []
+    is_win = os.name == "nt"
     for tok in shlex.split(tmpl, posix=not is_win):
         if is_win and len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'"):
             tok = tok[1:-1]
@@ -299,3 +350,57 @@ def run_template_cmd(tmpl: str, placeholders: dict[str, str], *,
         tail = (res.stderr or res.stdout or "")[-2000:]
         raise BackendError(f"{label} exited {res.returncode}:\n{tail}")
     return res
+
+
+# ---------------------------------------------------------------- vote fusion
+def vote_events(sources: dict[str, list[dict[str, Any]]],
+                min_votes: int = 2,
+                tol_sec: float = 0.06) -> list[dict[str, Any]]:
+    """Majority-vote fusion across transcription engines (default 2-of-3).
+
+    Same-pitch onsets within ``tol_sec`` from distinct sources cluster;
+    clusters backed by >= ``min_votes`` sources survive. Benchmark
+    2026-12-25 (four true-GT songs): 2-of-3 voting was the only fusion
+    with cross-song stable gain (Crazy Train .577, +.063 over the best
+    single engine); plain union/intersection generally lost. Output
+    events carry ``sources`` (the voters) and ``votes``.
+    """
+    if min_votes < 1:
+        raise BackendError("min_votes must be >= 1")
+    tagged: list[dict[str, Any]] = []
+    for src_name, evs in sources.items():
+        for e in evs:
+            tagged.append({**e, "_src": src_name})
+    tagged.sort(key=lambda x: (x["start"], x["pitch"]))
+    clusters: list[list[dict[str, Any]]] = []
+    for ev in tagged:
+        placed = False
+        for cl in clusters[-32:]:
+            head = cl[0]
+            if head["pitch"] == ev["pitch"] \
+                    and abs(head["start"] - ev["start"]) <= tol_sec:
+                if all(c["_src"] != ev["_src"] for c in cl):
+                    cl.append(ev)
+                    placed = True
+                    break
+        if not placed:
+            clusters.append([ev])
+    out: list[dict[str, Any]] = []
+    for cl in clusters:
+        srcs = sorted({c["_src"] for c in cl})
+        if len(srcs) < min_votes:
+            continue
+        base = max(cl, key=lambda c: float(c.get("confidence",
+                                                  c.get("amp", 0.5))))
+        merged = {k: v for k, v in base.items() if not k.startswith("_")}
+        merged["start"] = sum(float(c["start"]) for c in cl) / len(cl)
+        merged["end"] = float(max(c["end"] for c in cl))
+        merged["dur"] = max(0.02, merged["end"] - merged["start"])
+        merged["confidence"] = round(
+            sum(float(c.get("confidence", c.get("amp", 0.5)))
+                for c in cl) / len(cl), 3)
+        merged["sources"] = srcs
+        merged["votes"] = len(srcs)
+        out.append(merged)
+    out.sort(key=lambda x: (x["start"], x["pitch"]))
+    return out

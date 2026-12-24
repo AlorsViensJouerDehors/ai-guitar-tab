@@ -63,13 +63,22 @@ def main() -> int:
     parser.add_argument("--crepe", action="store_true", help="Legacy alias for --f0")
     parser.add_argument("--crepe-model", default="full", choices=["tiny", "full"])
     parser.add_argument("--engine", default="basic-pitch",
-                        choices=["basic-pitch", "muscriptor", "guitab", "external"],
-                        help="Transcription backend; muscriptor/guitab/external are user "
-                             "wrappers (AI_GUITAR_TAB_TRANSCRIBER_CMD protocol v1), "
-                             "no bundled/downloaded weights")
+                        choices=["basic-pitch", "harmonica", "muscriptor", "guitab", "external"],
+                        help="Transcription backend, default basic-pitch; harmonica "
+                             "(opt-in; --model-size medium|large, pair with "
+                             "--channel both) and muscriptor/guitab/external are "
+                             "user wrappers (AI_GUITAR_TAB_<ENGINE>_CMD protocol "
+                             "v1), no bundled/downloaded weights")
+    parser.add_argument("--vote", action="store_true",
+                        help="2-of-3 vote fusion basic-pitch+harmonica+external "
+                             "(default off; needs AI_GUITAR_TAB_HARMONICA_CMD and "
+                             "AI_GUITAR_TAB_EXTERNAL_CMD)")
     parser.add_argument("--weights", help="External backend weights path (preflight-checked, never downloaded)")
-    parser.add_argument("--model-size", help="External backend model size label (recorded only)")
+    parser.add_argument("--model-size", help="External backend model size (harmonica: medium default | large)")
     parser.add_argument("--backend-instrument", help="Instrument filter for multi-instrument backends")
+    parser.add_argument("--backend", default="auto",
+                        choices=["auto", "roformer-cascade", "demucs", "external"],
+                        help="Separation backend passed to audio_prep analyze (default: auto -> roformer-cascade on CUDA with audio-separator, else demucs)")
     parser.add_argument("--beat-backend", default="librosa", choices=["librosa", "beat-this", "auto"],
                         help="Beat tracker passed to audio_prep analyze: librosa (default), "
                              "beat-this (optional MIT package, user-installed, weights "
@@ -89,19 +98,22 @@ def main() -> int:
     parser.add_argument("--verify-bars", default="1-16", help="Bar range for A/B preview & verification (default: 1-16)")
     parser.add_argument("--ascii-bars", default="1-8", help="Bar range to print as ASCII preview (default: 1-8)")
     parser.add_argument("--bass", action="store_true", help="Also auto-transcribe bass.wav as a second draft")
-    parser.add_argument("--backend", default="auto",
-                        choices=["auto", "roformer-cascade", "demucs", "external"],
-                        help="Separation backend passed to audio_prep analyze (default: auto -> roformer-cascade on CUDA with audio-separator, else demucs)")
     parser.add_argument("--shifts", type=int, default=1, help="Demucs shifts (part of separation cache key)")
     parser.add_argument("--overlap", type=float, default=0.25, help="Demucs overlap (part of separation cache key)")
     args = parser.parse_args()
 
     # Preflight optional backends BEFORE separation: a missing wrapper or
     # typo'd checkpoint must fail in seconds, not after a Demucs run.
-    if args.engine != "basic-pitch":
-        pf = eb.preflight(args.engine, weights_path=args.weights)
+    preflight_engines = (["harmonica", "external"] if args.vote
+                         else [args.engine] if args.engine != "basic-pitch"
+                         else [])
+    for eng in preflight_engines:
+        pf = eb.preflight(
+            eng, weights_path=args.weights,
+            model_size=(args.model_size or "medium")
+            if eng == "harmonica" else None)
         if not pf.ok:
-            print(f"[pipeline] backend preflight failed: "
+            print(f"[pipeline] backend preflight failed ({eng}): "
                   f"{'; '.join(pf.problems)}\n{pf.guidance}", file=sys.stderr)
             return 2
     if args.beat_backend != "librosa":
@@ -123,8 +135,8 @@ def main() -> int:
 
     # 1. Audio prep (separation + beat/key/structure)
     prep_cmd = [py, str(SCRIPT_DIR / "audio_prep.py"), "analyze", str(audio_path), "--beats-per-bar", str(args.beats_per_bar),
-                "--backend", args.backend,
                 "--shifts", str(args.shifts), "--overlap", str(args.overlap),
+                "--backend", args.backend,
                 "--beat-backend", args.beat_backend,
                 "--beat-checkpoint", args.beat_checkpoint,
                 "--beat-device", args.beat_device,
@@ -184,6 +196,8 @@ def main() -> int:
         tr_cmd += ["--model-size", args.model_size]
     if args.backend_instrument:
         tr_cmd += ["--backend-instrument", args.backend_instrument]
+    if args.vote:
+        tr_cmd += ["--vote"]
     if args.crepe or args.f0:
         tr_cmd += ["--f0", "--f0-engine", args.f0_engine,
                    "--crepe-model", args.crepe_model,
