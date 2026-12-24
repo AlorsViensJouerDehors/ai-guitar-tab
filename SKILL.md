@@ -3,9 +3,10 @@ name: ai-guitar-tab
 description: >-
   Multimodal AI / LLM Agent Skill & Python CLI toolkit for transcribing songs into playable Guitar Pro 5 (.gp5) tabs.
   Provides 6-stem Demucs separation, 0.01-BPM drum linear-fit beat grids, pitch-preserving slow-down click previews,
-  48-bin exact-octave harmonic chord probing, Basic Pitch ONNX + TorchCREPE pitch radar, Viterbi fretboard fingering
-  optimization, declarative tab.json -> .gp5 compilation, and dual-metric (12-bin Chroma + 48-bin Octave-CQT) stereo
-  A/B verification. Use whenever the user asks to transcribe guitar/bass tabs, generate .gp5 / Guitar Pro files,
+  48-bin exact-octave harmonic chord probing, Basic Pitch ONNX + SwiftF0/CREPE pitch radar with L/R dual-channel merge,
+  Viterbi fretboard fingering optimization, declarative tab.json -> .gp5 compilation, dual-metric (12-bin Chroma +
+  48-bin Octave-CQT, onset/roll F1) stereo A/B verification, and MIDI/MusicXML/alphaTex export, single-file HTML
+  preview, and slow-practice renders. Use whenever the user asks to transcribe guitar/bass tabs, generate .gp5 / Guitar Pro files,
   simplify or revoice tabs, verify tab accuracy, 扒谱, 扒吉他谱, 做 Guitar Pro 谱, 生成 .gp5, 改谱, or 转写吉他/贝斯音轨.
 ---
 
@@ -13,8 +14,8 @@ description: >-
 
 An **acoustic-probe + multimodal-ear closed-loop workflow** that equips a strong multimodal LLM Agent (capable of natively listening to `.wav` clips and inspecting fretboard images/video frames) to transcribe songs into playable, TuxGuitar / Guitar Pro 5 compatible `.gp5` tablature.
 
-> **Core Rule & Honest Boundary**: Pure DSP / ML pitch detectors (`Basic Pitch`, `TorchCREPE`) are only an **initial data radar**—never deliver raw unverified automated output as a finished guitar tab! Distorted harmonics, chorus modulation, reverb smearing, and 6-string fretboard degeneracy cause frequent octave errors and unplayable fingerings in raw automated output. A genuinely playable tab **requires** completing the closed loop:
-> **1. Draft Radar → 2. Segment Slow-Down Listening + `chord-probe` → 3. Declarative `patterns + arrangement` Authoring → 4. Dual-Metric (`12-bin Chroma` + `48-bin Octave-CQT`) & Stereo L/R A/B Listening Verification.**
+> **Core Rule & Honest Boundary**: Pure DSP / ML pitch detectors (`Basic Pitch`, `SwiftF0`/`TorchCREPE`) are only an **initial data radar**—never deliver raw unverified automated output as a finished guitar tab! Distorted harmonics, chorus modulation, reverb smearing, and 6-string fretboard degeneracy cause frequent octave errors and unplayable fingerings in raw automated output. A genuinely playable tab **requires** completing the closed loop:
+> **1. Draft Radar → 2. Segment Slow-Down Listening + `chord-probe` → 3. Declarative `patterns + arrangement` Authoring → 4. Dual-Metric (`12-bin Chroma` + `48-bin Octave-CQT` + onset/roll F1) & Stereo L/R A/B Listening Verification.** Verify is a bad-tab filter, not a good-tab proof (5–10% pitch errors can pass; fingering/dynamics invisible) — never skip the A/B listen because scores look high. A synthetic-data CNN transcriber is under offline exploration and is **not integrated** (no command/flag/model in this repo); do not promise or invoke it.
 
 ---
 
@@ -57,7 +58,9 @@ An **acoustic-probe + multimodal-ear closed-loop workflow** that equips a strong
 ```bash
 python "<SKILL_DIR>/scripts/tab_pipeline.py" "<song.flac>" --bass --verify-bars 1-16 --ascii-bars 1-8
 ```
-* For straight 8th-note punk / post-punk / indie strumming with heavy chorus or reverb, add `--grid 8` so reverb tails aren't chopped into noisy 16th notes.
+* For straight 8th-note punk / post-punk / indie strumming with heavy chorus or reverb, add `--grid 8` so reverb tails aren't chopped into noisy 16th notes. For triplet/swing sections add `--multi-grid` (per-bar grid choice; default off, default output unchanged).
+* `--channel auto` is the pipeline default: strong stereo separation triggers L+R dual transcription with merge (hard-panned dual guitars collapse in mono). Check `dual_guitar_gate` in the summary — suggested split bars are a decision for you/the user, not an automatic two-track split. Standalone `transcribe_notes.py` defaults to `--channel mono`; pass `both|auto` explicitly.
+* Beat grid default is librosa. `--beat-backend beat-this|auto` (user-installed Beat This!, MIT, weights not bundled) is opt-in; if it falls back, `beat_backend_fallback` says why — report that instead of silently trusting the grid.
 * Inspect 4 critical signals in the output:
   1. **Half/Double-Time BPM**: Compare `bpm`, `half_bpm`, `double_bpm`, and `candidate_bpms`; re-run with `--bpm <val>` if needed.
   2. **`guitar_start_sec` & `other_bleed_warning`**: Verify Bar 1 aligns with actual guitar entry; if `other_bleed_warning` is true (high-gain/chorus guitar leaked into `other.wav`), pass `--mix-other-gain 0.4` during listening and transcription.
@@ -76,6 +79,7 @@ python "<SKILL_DIR>/scripts/audio_prep.py" listen "<guitar.wav>" \
 python "<SKILL_DIR>/scripts/audio_prep.py" chord-probe "<guitar.wav>" \
   --bpm 130 --bar1-offset 3.7326 --bars 3,7,11,15 --beat-range 0-3.4 --roots A,D,G
 ```
+* Read the probe's **margin tiers**, not just top1: `margin<1` = undecidable (listen / widen `--bars` / add `--bass-audio` soft root prior; do not write top1 into the tab), `1–4` = candidate set to disambiguate by ear, `>=4` with raw score `>=55` = trustworthy. Defaults are `--harmonic-profile geom`, `--bank full` with quality-complexity prior; `--bank core` is the stricter candidate set when extended qualities keep stealing score.
 
 ### Step 3: Author Clean `tab.json` (`patterns + arrangement`) & Compile `.gp5`
 * Read `<SKILL_DIR>/references/tab_json_schema.md` and structure the verified riffs under `patterns` and `arrangement` with clear `section` markers.
@@ -92,13 +96,27 @@ python "<SKILL_DIR>/scripts/gp_tool.py" verify "<Artist - Song.gp5>" \
   --ref "<guitar.wav>" --bar1-offset <first_downbeat_sec> --bpm <exact_bpm> \
   --bars 1-16 --track 0 --auto-align --ab-out "<final_ab_intro.wav>"
 ```
-* **Acceptance Gate**:
-  * `Pitch/Chroma (12-bin)` should typically reach `80%–95%+` on core riffs;
+* **Acceptance Gate** (a filter, not a proof — see metric interpretation below):
+  * `Pitch/Chroma (12-bin)` should typically reach `80%–95%+` on core riffs, but 5–10% wrong pitches can still pass; high scores never replace the A/B listen.
   * `Octave-CQT (48-bin)` must be checked simultaneously (typically `75%–88%+` with **zero `OCTAVE WARNING`**). High Chroma + low Octave-CQT **with `|shift| >= 5.5` st** means wrong octave—shift register before delivering. The same gap with shift near 0 is usually timbre (bright guitar vs synth), not register: run the `+12` variant and keep whichever scores higher.
+  * Check `onset_f1` precision/recall for extra/missing attacks Chroma averages away, `roll_f1` for pitch+time occupancy, active-only vs headline for whole missing/extra bars, and any LAG (`|lag|>100ms`) / TUNING (`>=0.8` st) warnings before accepting.
 * **Listen to `<final_ab_intro.wav>`** (Left = Original Guitar, Right = Synthesized Tab) to confirm pitch, octave, rhythm groove, and articulations lock in tightly.
 
----
+### Step 5: Deliverables Beyond `.gp5` (on request)
+```bash
+python "<SKILL_DIR>/scripts/gp_tool.py" export "<final.tab.json>" --format all -o "<final>"
+python "<SKILL_DIR>/scripts/gp_tool.py" preview "<final.tab.json>" -o "<final-preview.html>"
+python "<SKILL_DIR>/scripts/gp_tool.py" practice "<final.tab.json>" --bars 81-88 --tempo 0.5,0.7,1.0 --repeat 2 -o "<practice.wav>"
+```
+* `export`: MIDI string-per-channel (fingering round-trips; `--track-channels` for playback), MusicXML TAB + harmony, alphaTex. Confidence has no standard home in any format (`--include-confidence` = non-standard MusicXML words, only on request).
+* `preview`: single offline HTML, confidence colour bars + low-confidence filter + click-to-play; feed `tab.json` so confidence survives. A review surface, not a GP replacement.
+* `practice`: score re-render at ramped tempos with click/count-in; pitch exact, unlike stretching the original audio.
 
+## Optional Backends & Licences (nothing bundled)
+
+No third-party weights or GPL/non-commercial code are vendored. SwiftF0 (MIT) is the default F0 with TorchCREPE fallback; Beat This! (CPJKU, MIT code+weights, not bundled, `small0` ~8MB first-use download) is opt-in via `--beat-backend`; MuScriptor weights are CC BY-NC non-commercial and user-installed only (`--engine muscriptor` — flag the licence before commercial use); `--engine external` / `separate --backend external` run the user's own command templates (`AI_GUITAR_TAB_TRANSCRIBER_CMD` / `AI_GUITAR_TAB_SEPARATOR_CMD`) — several circulating guitar-separation weights have unknown/non-commercial licences, which is why they stay external. Synthetic-CNN transcription is offline exploration only, not integrated.
+
+---
 
 ## Cache, Cost & Metric Interpretation (read before re-running things)
 

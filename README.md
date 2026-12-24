@@ -44,12 +44,12 @@ If you have ever tried converting an electric guitar track to MIDI or Tab with t
 ```mermaid
 flowchart LR
     A["Song Audio (.flac/.mp3/.wav)"] --> B["1. audio_prep.py\nDemucs 6-Stem + 0.01 BPM Grid\n+ 4-Bar Structure Map"]
-    B --> C["2. transcribe_notes.py\nBasic Pitch ONNX + TorchCREPE\n(Initial Radar Draft)"]
+    B --> C["2. transcribe_notes.py\nBasic Pitch ONNX + SwiftF0 F0\n(Initial Radar Draft, L/R dual-channel)"]
     B --> D["3. Multimodal Ear & Microscope\n0.7x Click WAV Slice Listening\n+ 48-bin chord-probe"]
     C --> E["4. Multimodal LLM Authoring\nDeclarative tab.json\n(patterns + arrangement)"]
     D --> E
     E --> F["5. fretboard_solver.py + gp_tool.py\nViterbi Fingering DP\n-> Validated .gp5"]
-    F --> G["6. Dual-Metric + Stereo A/B Gate\n12-bin Chroma & 48-bin Octave-CQT\nLeft=Original / Right=Synth WAV"]
+    F --> G["6. Dual-Metric + Stereo A/B Gate\nChroma & Octave-CQT + onset/roll F1\nLeft=Original / Right=Synth WAV"]
     G -- "Octave Warning or Ear Mismatch" --> D
 ```
 
@@ -65,11 +65,76 @@ flowchart LR
 
 ---
 
+## 🆕 Feature Notes (dual-channel, export, preview, practice, verify)
+
+These are tools around the same closed loop, not a new promise of one-click transcription. The automated pass is still a draft; the multimodal ear + probe + A/B loop above is still what makes it a tab.
+
+### Dual-channel transcription (hard-panned dual guitars)
+
+A mono mixdown can collapse two hard-panned guitars into one confused draft — in our internal test material this was the single biggest recall loss in a dual-guitar chorus. `transcribe_notes.py --channel both` transcribes left and right separately and merges/dedupes the events; `--channel auto` (the `tab_pipeline.py` default) enables that only when stereo separation is strong, and the pipeline summary's `dual_guitar_gate` *suggests* bars that may deserve two guitar tracks (exclusive-side fraction `>=0.45` and `>=12` notes/bar). It is a suggestion for a human/agent decision, not an automatic split. `transcribe_notes.py` alone still defaults to `--channel mono`; pass `both|auto` explicitly there.
+
+### Export: MIDI / MusicXML / alphaTex (zero new dependencies)
+
+```bash
+python scripts/gp_tool.py export "final.tab.json" --format all -o "final"
+```
+
+MIDI is one channel per (track, string) by default, so string/fret fingering round-trips; `--track-channels` produces a playback-oriented file instead. MusicXML 4.0 carries a TAB staff with `technical string/fret` plus `harmony` chord labels. alphaTex emits `fret.string.duration` tokens (chord labels/bends as comments). Per-measure confidence has no standard home in any of these formats; `--include-confidence` adds it to MusicXML as non-standard direction words only if you ask.
+
+### HTML preview (single file, offline)
+
+```bash
+python scripts/gp_tool.py preview "final.tab.json" -o "final-preview.html"
+```
+
+One self-contained HTML file, no external references: per-bar confidence colour bars with a low-confidence filter, section/chord labels, click-a-bar WebAudio audition, full-track playback with bar highlight, 40–160% tempo. Feed it `tab.json` (not `.gp5`) if you want the confidence data to survive. It is a review surface, not a Guitar Pro replacement.
+
+### Practice renders (slow-down loops from the score)
+
+```bash
+python scripts/gp_tool.py practice "final.tab.json" \
+  --bars 81-88 --tempo 0.5,0.7,1.0 --repeat 2 -o "practice_81-88.wav"
+```
+
+Re-rendered from the score, so pitch is exact at every tempo (unlike time-stretching the original). Includes metronome click, accented count-in (`--count-in`, `--no-click`), tempo-ramp loops, and `--split` / `{tempo}` in `-o` for one file per tempo. Tempo accepts factors, percents, or BPM.
+
+### Reading `verify`: it is a bad-tab filter, not a good-tab proof
+
+Perturbation tests on our own material are blunt about this: 5–10% wrong pitches can be indistinguishable, all-wrong chord quality costs only a few points, dropping 30% of strums barely moves Chroma, fingering position and dynamics are invisible to it, and a global half-beat shift is absorbed by `--auto-align`. A passing score means "no systematic error detected", never "this tab is correct". That is why the newer auxiliary metrics exist — read them together:
+
+| Signal | What it catches | How to read it |
+| :--- | :--- | :--- |
+| `Pitch/Chroma (12-bin)` | Wrong pitch classes / chord roots | Headline only; averages away dropped strums |
+| `Octave-CQT (48-bin)` + shift | Wrong octave register | `[!] OCTAVE WARNING` requires a real shift (`\|shift\| >= 5.5` st); a gap with shift near 0 is usually bright timbre vs. the synth — confirm with a `+12`/`-12` variant before moving register |
+| `onset_f1` (precision/recall) | Extra / missing attacks | Precision low = tab invents attacks; recall low = attacks missing; both `>=0.8` with mediocre Chroma = rhythm right, pitches wrong |
+| `roll_f1` | Pitch+time occupancy | Frame-level complement to Chroma; low roll + high Chroma = right notes, wrong placement/duration |
+| Active-only vs. headline | Whole missing/extra bars | Headline low + active-only high = check `missing_bars`/`extra_bars`, not uniformly wrong notes. Silent bars are excluded, never scored 0 |
+| Lag / tuning warnings | Alignment & tuning drift | `\|lag\| > 100ms` raises LAG WARNING (compare `onset_corr_zerolag` vs `onset_corr`); shift `>=0.8` st raises TUNING SHIFT WARNING and is reported, never silently compensated |
+
+The stereo L/R A/B listen remains mandatory. Metrics filter out bad tabs cheaply; ears decide.
+
+### Optional backends & licences (nothing extra is bundled)
+
+No third-party weights or GPL/non-commercial code are vendored in this repo. Optional backends are user-installed and lazily loaded, with loud fallback where applicable:
+
+| Backend | Enable | Licence / bundling |
+| :--- | :--- | :--- |
+| SwiftF0 (default F0) | `requirements-f0.txt` / `pip install swift-f0` | MIT, 132KB ONNX; TorchCREPE is the fallback (CPU `full` is ~6x realtime — prefer SwiftF0/`tiny`, `full` only on solo segments) |
+| Beat This! beat/downbeat | `audio_prep.py analyze --beat-backend beat-this` after `pip install beat-this rotary-embedding-torch` | CPJKU, MIT code + weights; weights **not bundled** (`small0` ~8MB downloads on first use); unavailable → librosa grid + `beat_backend_fallback` recorded. Default stays librosa |
+| MuScriptor | `transcribe_notes.py --engine muscriptor` | User-installed; weights are CC BY-NC (non-commercial) and are **not bundled** — check its terms before any commercial use |
+| External transcriber / separator | `--engine external` (`AI_GUITAR_TAB_TRANSCRIBER_CMD`) / `separate --backend external` (`AI_GUITAR_TAB_SEPARATOR_CMD`) | Your own command template (e.g. a RoFormer separator you obtained yourself); this repo ships no such weights — several guitar-separation weights circulating online have unknown or non-commercial licences, which is exactly why they stay external |
+
+### Honest status of experiments not in this repo
+
+A small synthetic-data CNN transcriber is being explored offline (domain-randomized synthetic training; promising as a candidate-pitch/calibration aid on internal material). It is **not integrated**: there is no command, flag, or bundled model for it, and it will not become a default without zero-shot validation on more songs. Likewise, piano-transcription models and commercial transcription services have been surveyed for transferable ideas only — none is a dependency or a bundled backend. If a capability is not in `--help`, it is not in the product.
+
+---
+
 ## 🚀 Quick Start
 
 ### 1. Install Dependencies
 
-Python **3.10 – 3.12** is recommended (CUDA GPU optional but accelerates `Demucs` and `TorchCREPE` 10x):
+Python **3.10 – 3.12** is recommended (CUDA GPU optional but accelerates `Demucs` (and TorchCREPE, if you use it)):
 
 ```bash
 git clone https://github.com/AlorsViensJouerDehors/ai-guitar-tab.git
@@ -81,10 +146,22 @@ python -m venv .venv
 # macOS / Linux:
 # source .venv/bin/activate
 
-pip install -r requirements.txt   # full pipeline
-# Minimal mode (edit/compile/validate tabs only, ~0.5MB):
+pip install -r requirements.txt   # full pipeline (all tiers below except optional)
+# Minimal mode (edit/compile/validate/export/preview tabs only, ~0.5MB):
 # pip install -r requirements-core.txt
 ```
+
+Dependencies are split into tiers — install only what you run:
+
+| File | Covers |
+| :--- | :--- |
+| `requirements-core.txt` | `build`/`validate`/`ascii`/`inspect`/`export`/`preview`/`revoice` (PyGuitarPro only, ~0.5MB) |
+| `requirements-dsp.txt` | `analyze`/`chord-probe`/`listen`/`verify`/`render` (librosa stack) |
+| `requirements-transcribe.txt` | Basic Pitch ONNX draft transcription (`basic-pitch[onnx]` — the extra matters, bare `basic-pitch` can pull TensorFlow) |
+| `requirements-separation.txt` | Demucs 6-stem separation (torch; `torchaudio` deliberately absent — nothing uses it) |
+| `requirements-f0.txt` | SwiftF0 (default F0) + TorchCREPE fallback |
+| `requirements-optional.txt` | `static-ffmpeg` (only if no system ffmpeg) and commented Beat This! lines |
+| `requirements.txt` | All of the above except optional |
 
 *(Optional for high-realism `.gp5` SoundFont rendering)*: Install [FluidSynth](https://www.fluidsynth.org/) or [TuxGuitar](https://www.tuxguitar.app/) and place any General MIDI `.sf2` SoundFont in `./soundfonts/` (or set `AI_GUITAR_TAB_SF2=/path/to/soundfont.sf2`). If absent, `gp_tool.py` automatically falls back to its built-in plucked-string synthesizer so `render` and `verify` still work out of the box.
 
@@ -120,6 +197,16 @@ python scripts/audio_prep.py chord-probe ".cache/stems/<song_hash>/guitar.wav" \
 python scripts/gp_tool.py verify "final.gp5" \
   --ref ".cache/stems/<song_hash>/guitar.wav" \
   --bar1-offset 0.42 --bpm 130 --bars 1-16 --auto-align --ab-out "ab_check.wav"
+
+# 5. Export MIDI / MusicXML / alphaTex (string/fret preserved, zero new deps)
+python scripts/gp_tool.py export "final.tab.json" --format all -o "final"
+
+# 6. Single-file HTML preview (confidence bars, low-confidence filter, click-to-play)
+python scripts/gp_tool.py preview "final.tab.json" -o "final-preview.html"
+
+# 7. Slow-practice audio: bars 81-88, 50%->70%->100% ramp loop, click + count-in
+python scripts/gp_tool.py practice "final.tab.json" \
+  --bars 81-88 --tempo 0.5,0.7,1.0 --repeat 2 -o "practice_81-88.wav"
 ```
 
 ---
@@ -131,15 +218,18 @@ ai-guitar-tab/
 ├── SKILL.md                          # Multimodal Agent Skill workflow & guardrails
 ├── README.md                         # English documentation
 ├── README.zh-CN.md                   # Chinese documentation (简体中文)
-├── requirements.txt                  # Python dependencies
+├── requirements.txt                  # Full install (core+dsp+transcribe+separation+f0)
+├── requirements-core.txt             # Minimal tier (~0.5MB) ... plus -dsp/-transcribe/
+│                                     #   -separation/-f0/-optional tier files
+├── tests/                            # unittest regression tests (python -m unittest discover -s tests)
 ├── references/
 │   ├── tab_json_schema.md            # Declarative tab.json IR & articulation flags spec
 │   └── tunings_and_chords.json       # Guitar/Bass tunings, GM programs & open chord shapes
 └── scripts/
     ├── audio_prep.py                 # Demucs 6-stem cache, 0.01-BPM grid, slow-down click clip, chord-probe
-    ├── transcribe_notes.py           # Basic Pitch ONNX + harmonic ghost filter + TorchCREPE solo tracker
+    ├── transcribe_notes.py           # Basic Pitch ONNX + ghost filter + SwiftF0/CREPE F0, L/R dual-channel, multi-grid
     ├── fretboard_solver.py           # Viterbi DP ergonomic string/fret solver & tuning revoicer
-    ├── gp_tool.py                    # GP3/4/5 inspect, ASCII, build, validate, synth render & dual-metric A/B verify
+    ├── gp_tool.py                    # GP3/4/5 inspect, ASCII, build, validate, render, verify, export, HTML preview, practice
     └── tab_pipeline.py               # End-to-end draft & verification bootstrapper
 ```
 
