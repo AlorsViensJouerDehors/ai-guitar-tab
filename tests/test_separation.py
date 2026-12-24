@@ -1,0 +1,64 @@
+#!/usr/bin/env python3
+"""Regression tests: separation cache key includes parameters."""
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+
+import audio_prep as ap  # noqa: E402
+
+
+class TestCacheKey(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.audio = Path(self.tmp.name) / "song.flac"
+        self.audio.write_bytes(b"fake")
+        self.cache = Path(self.tmp.name) / "stems"
+        patcher = mock.patch.object(ap, "CACHE_ROOT", self.cache)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_params_change_key(self):
+        base = ap.stem_cache_dir(self.audio, "htdemucs_6s")
+        self.assertNotEqual(base, ap.stem_cache_dir(
+            self.audio, "htdemucs_6s", shifts=2))
+        self.assertNotEqual(base, ap.stem_cache_dir(
+            self.audio, "htdemucs_6s", overlap=0.5))
+        self.assertNotEqual(base, ap.stem_cache_dir(
+            self.audio, "htdemucs_6s", segment=7.0))
+        self.assertNotEqual(base, ap.stem_cache_dir(
+            self.audio, "htdemucs_6s", backend="external"))
+        self.assertEqual(base, ap.stem_cache_dir(self.audio, "htdemucs_6s"))
+
+    def _make_legacy(self):
+        legacy = ap._legacy_stem_cache_dir(self.audio, "htdemucs_6s")
+        legacy.mkdir(parents=True)
+        stems = {}
+        for name in ("guitar", "bass", "other", "drums"):
+            f = legacy / f"{name}.wav"
+            f.write_bytes(b"x")
+            stems[name] = str(f)
+        (legacy / "manifest.json").write_text(json.dumps(
+            {"stems": stems, "model": "htdemucs_6s"}))
+        return stems
+
+    def test_legacy_adopted_for_defaults_only(self):
+        self._make_legacy()
+        m = ap.find_or_separate_stems(self.audio, stems="guitar,bass")
+        self.assertTrue(m["cached"])
+        self.assertTrue(m["adopted_legacy_cache"])
+        # Non-default params must NOT silently reuse the legacy stems:
+        # external backend without its env template raises on cache miss.
+        with mock.patch.dict("os.environ", {}, clear=True):
+            with self.assertRaises(RuntimeError):
+                ap.find_or_separate_stems(self.audio, stems="guitar",
+                                          backend="external")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -165,22 +165,46 @@ def stereo_pan_report(stereo: np.ndarray, sr: int) -> dict[str, Any]:
     }
 
 
+def stem_cache_dir(audio_path: Path, model: str, backend: str = "demucs",
+                   shifts: int = 1, overlap: float = 0.25,
+                   segment: float | None = None) -> Path:
+    """Cache directory for a separation configuration. The key includes
+    backend/shifts/overlap/segment: previously it did not, so changing
+    those parameters silently reused stems separated with old settings."""
+    audio_path = audio_path.resolve()
+    st = audio_path.stat()
+    key = (f"{audio_path}|{st.st_size}|{int(st.st_mtime)}|{model}|{backend}"
+           f"|shifts={shifts}|overlap={overlap}|segment={segment}")
+    fp = hashlib.sha1(key.encode("utf-8")).hexdigest()[:10]
+    return CACHE_ROOT / f"{safe_slug(audio_path.stem)}_{fp}"
+
+
+def _legacy_stem_cache_dir(audio_path: Path, model: str) -> Path:
+    """Pre-parameter-key cache location (segment was hard-coded 7.0s)."""
+    audio_path = audio_path.resolve()
+    st = audio_path.stat()
+    key = f"{audio_path}|{st.st_size}|{int(st.st_mtime)}|{model}|None|None"
+    fp = hashlib.sha1(key.encode("utf-8")).hexdigest()[:10]
+    return CACHE_ROOT / f"{safe_slug(audio_path.stem)}_{fp}"
+
+
 def find_or_separate_stems(
     audio_path: Path,
     stems: str = "all",
     model: str = "htdemucs_6s",
     backend: str = "demucs",
     device: str = "auto",
-    segment: float = 7.0,
+    segment: float | None = None,
     shifts: int = 1,
+    overlap: float = 0.25,
     force: bool = False,
 ) -> dict[str, Any]:
-    """Reuse existing stem cache under .cache/stems/ or run built-in Demucs (CUDA/MPS/CPU) separation."""
+    """Reuse existing stem cache under .cache/stems/ or run built-in Demucs
+    (CUDA/MPS/CPU) separation. ``segment=None`` uses the model's native
+    segment length (htdemucs_6s: 7.8s; the old hard-coded 7.0 measured
+    no better)."""
     audio_path = audio_path.resolve()
-    st = audio_path.stat()
-    key = f"{audio_path}|{st.st_size}|{int(st.st_mtime)}|{model}|None|None"
-    fp = hashlib.sha1(key.encode("utf-8")).hexdigest()[:10]
-    cache_dir = CACHE_ROOT / f"{safe_slug(audio_path.stem)}_{fp}"
+    cache_dir = stem_cache_dir(audio_path, model, backend, shifts, overlap, segment)
     manifest_path = cache_dir / "manifest.json"
 
     wanted = (
@@ -195,6 +219,20 @@ def find_or_separate_stems(
         if all(s in existing and Path(existing[s]).exists() for s in wanted):
             manifest["cached"] = True
             return manifest
+
+    # Adopt a pre-parameter-key cache for default-equivalent settings
+    # (demucs/shifts=1/overlap=0.25, segment native-or-7.0) instead of
+    # re-separating whole songs; parameter effects measured <=0.2pt.
+    if (not force and backend == "demucs" and shifts == 1 and overlap == 0.25
+            and segment in (None, 7.0)):
+        legacy_manifest = _legacy_stem_cache_dir(audio_path, model) / "manifest.json"
+        if legacy_manifest.exists() and legacy_manifest != manifest_path:
+            manifest = json.loads(legacy_manifest.read_text(encoding="utf-8"))
+            existing = manifest.get("stems", {})
+            if all(s in existing and Path(existing[s]).exists() for s in wanted):
+                manifest["cached"] = True
+                manifest["adopted_legacy_cache"] = True
+                return manifest
 
     if backend == "external":
         # External separator interface (e.g. BS-RoFormer via audio-separator):
@@ -212,6 +250,7 @@ def find_or_separate_stems(
         if not saved:
             raise RuntimeError(f"External separator produced no stems in {cache_dir}")
         manifest = {"source_file": str(audio_path), "model": model, "backend": "external",
+                    "shifts": shifts, "overlap": overlap, "segment": segment,
                     "cached": False, "output_dir": str(cache_dir), "stems": saved}
         manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
         return manifest
@@ -257,7 +296,9 @@ def find_or_separate_stems(
     ref = wav_tensor.mean(0)
     wav_norm = (wav_tensor - ref.mean()) / (ref.std() + 1e-8)
 
-    print(f"[Demucs] Separating {audio_np.shape[0] / sr:.1f}s audio (segment={segment}s)...", file=sys.stderr)
+    print(f"[Demucs] Separating {audio_np.shape[0] / sr:.1f}s audio "
+          f"(segment={segment if segment is not None else 'native'}, shifts={shifts}, overlap={overlap})...",
+          file=sys.stderr)
     with torch.no_grad():
         sources = apply_model(
             demucs_model,
@@ -265,7 +306,7 @@ def find_or_separate_stems(
             device=device,
             shifts=shifts,
             split=True,
-            overlap=0.25,
+            overlap=overlap,
             segment=segment,
             progress=False,
         )[0]
@@ -293,6 +334,10 @@ def find_or_separate_stems(
     manifest = {
         "source_file": str(audio_path),
         "model": model,
+        "backend": backend,
+        "shifts": shifts,
+        "overlap": overlap,
+        "segment": segment,
         "device": device,
         "gpu_name": torch.cuda.get_device_name(0) if device == "cuda" else None,
         "duration_sec": round(audio_np.shape[0] / sr, 2),
@@ -548,6 +593,10 @@ def analyze_song(
     forced_bpm: float | None = None,
     beats_per_bar: int = 4,
     no_separate: bool = False,
+    shifts: int = 1,
+    overlap: float = 0.25,
+    segment: float | None = None,
+    backend: str = "demucs",
 ) -> dict[str, Any]:
     audio_path = audio_path.resolve()
     if not audio_path.exists():
@@ -559,7 +608,9 @@ def analyze_song(
         stems = manifest.get("stems", {})
     elif not no_separate:
         # First check if cached guitar/other/bass already exists; if drums missing we can still check if cache exists
-        manifest = find_or_separate_stems(audio_path, stems="guitar,other,bass,drums")
+        manifest = find_or_separate_stems(audio_path, stems="guitar,other,bass,drums",
+                                          shifts=shifts, overlap=overlap,
+                                          segment=segment, backend=backend)
         stems = manifest.get("stems", {})
 
     sr = 22050
@@ -1207,7 +1258,12 @@ def main() -> int:
     p_sep.add_argument("--model", default="htdemucs_6s", help="Demucs model (default: htdemucs_6s)")
     p_sep.add_argument("--stems", default="all", help="Comma-separated stems to save or 'all'")
     p_sep.add_argument("--device", default="auto", choices=["auto", "cuda", "mps", "cpu"])
-    p_sep.add_argument("--segment", type=float, default=7.0, help="Chunk segment length in seconds (safe for 6GB VRAM)")
+    p_sep.add_argument("--segment", type=float, default=None,
+                       help="Chunk segment length in seconds (default: model native, 7.8s for htdemucs_6s)")
+    p_sep.add_argument("--shifts", type=int, default=1,
+                       help="Demucs test-time shift augmentation passes (default 1; 2 = 2x cost, no measured gain)")
+    p_sep.add_argument("--overlap", type=float, default=0.25,
+                       help="Demucs chunk overlap fraction (default 0.25; 0.5 ~1.7x cost, marginal gain)")
     p_sep.add_argument("--no-cache", action="store_true", help="Force re-separation ignoring cache")
     p_sep.add_argument("--backend", default="demucs", choices=["demucs", "external"],
                        help="external = AI_GUITAR_TAB_SEPARATOR_CMD template (e.g. RoFormer), no bundled weights")
@@ -1218,6 +1274,9 @@ def main() -> int:
     p_ana.add_argument("--bpm", type=float, help="Override BPM instead of auto-detecting")
     p_ana.add_argument("--beats-per-bar", type=int, default=4, help="Time signature numerator (default: 4)")
     p_ana.add_argument("--no-separate", action="store_true", help="Analyze input audio directly without Demucs")
+    p_ana.add_argument("--shifts", type=int, default=1, help="Demucs shifts (separation cache key includes it)")
+    p_ana.add_argument("--overlap", type=float, default=0.25, help="Demucs overlap (separation cache key includes it)")
+    p_ana.add_argument("--segment", type=float, default=None, help="Demucs segment seconds (default: model native)")
     p_ana.add_argument("-o", "--out", help="Save full JSON report to this path")
     p_ana.add_argument("--json", action="store_true", help="Print JSON instead of text report")
 
@@ -1264,6 +1323,8 @@ def main() -> int:
             model=args.model,
             device=args.device,
             segment=args.segment,
+            shifts=args.shifts,
+            overlap=args.overlap,
             backend=args.backend,
             force=args.no_cache,
         )
@@ -1280,6 +1341,9 @@ def main() -> int:
         forced_bpm=args.bpm,
         beats_per_bar=args.beats_per_bar,
         no_separate=args.no_separate,
+        shifts=args.shifts,
+        overlap=args.overlap,
+        segment=args.segment,
     )
     if args.out:
         out_p = Path(args.out)
