@@ -25,3 +25,10 @@ static-ffmpeg>=2.5
 # this project at all: weights are CC BY-NC (MuScriptor, gated on HF)
 # / CC BY-NC-SA (guitab), user-downloaded and wrapped via
 # AI_GUITAR_TAB_TRANSCRIBER_CMD protocol v1 (see README).
+#
+# Synthetic-CNN candidate engine (scripts/synth_cnn.py, interface-only,
+# default off, NO weights bundled or downloaded): the default
+# TorchScript runner lazily imports torch. Only needed if you supply
+# your own purely-synthetic-trained weights; background-mix weights
+# contain real recording material and must not be redistributed.
+# torch>=2
