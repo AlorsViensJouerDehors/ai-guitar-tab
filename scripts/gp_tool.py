@@ -9,6 +9,9 @@ Subcommands:
   validate <file.gp5>            Verify round-trip parse, bar durations, string/fret bounds & TuxGuitar safety
   render   <file.gp5|tab.json>   Synthesize WAV via FluidSynth + SoundFont (.sf2) (with built-in plucked-string fallback)
   verify   <file.gp5|tab.json>   Score 12-bin Chroma + 48-bin Octave-CQT + Onset vs reference audio + Stereo L/R A/B WAV
+  export   <file.gp5|tab.json>   Export MIDI (string-per-channel) / MusicXML / alphaTex, zero new deps
+  preview  <file.gp5|tab.json>   Single-file HTML preview (confidence bars, click-to-play KS synth)
+  practice <file.gp5|tab.json>   Slow-practice WAV: bar range x tempo list/ramp + click + count-in
 """
 
 from __future__ import annotations
@@ -1266,6 +1269,613 @@ def synthesize_events_fluidsynth(
 
 
 # ============================================================================
+# Export: MIDI (string-per-channel) / MusicXML / alphaTex -- zero new deps.
+#
+# All exporters consume the declarative tab.json spec (a .gp5 input is first
+# converted via gp_song_to_tab_json, which drops per-measure confidence).
+# String/fret survive in every format:
+#   MIDI     one channel per (track, string); fret = pitch - open-string pitch
+#   MusicXML <notations><technical><string>/<fret> on a TAB staff + <harmony>
+#   alphaTex fret.string.duration tokens
+# Known losses (documented, not silent): per-measure confidence has no home in
+# any standard format (MusicXML can carry it as non-standard direction words
+# with --include-confidence); alphaTex bend detail is dropped; MIDI chord
+# labels/sections become marker meta events only.
+# ============================================================================
+
+def load_spec_any(path: Path) -> dict[str, Any]:
+    """Load tab.json directly, or convert a .gp3/.gp4/.gp5 file to spec form."""
+    if path.suffix.lower() == ".json":
+        return json.loads(path.read_text(encoding="utf-8"))
+    return gp_song_to_tab_json(gp.parse(str(path)))
+
+
+def beat_duration_beats(spec_d: str | int) -> float:
+    """Duration spec ('8', '4.', '8t') -> length in quarter-note beats."""
+    val, is_dotted, enters, times = parse_duration_spec(spec_d)
+    beats = 4.0 / val
+    if is_dotted:
+        beats *= 1.5
+    if enters != 1:
+        beats *= times / enters
+    return beats
+
+
+def note_flag_list(note_entry: list[Any]) -> list[Any]:
+    """Normalise the optional 3rd element of [string, fret, flags]."""
+    if len(note_entry) < 3 or note_entry[2] is None:
+        return []
+    raw = note_entry[2]
+    if isinstance(raw, str):
+        return [t.strip() for t in raw.split(",") if t.strip()]
+    if isinstance(raw, list):
+        return list(raw)
+    return [raw]
+
+
+def bend_semitones(flags: list[Any]) -> tuple[str, float] | None:
+    """Return (kind, semitones) for bend flags: b/br/pb + whole-steps, or dict."""
+    for f in flags:
+        if isinstance(f, dict) and f.get("type") in ("bend", "bendRelease", "prebend"):
+            kind = {"bend": "b", "bendRelease": "br", "prebend": "pb"}[f["type"]]
+            return kind, float(f.get("semitones", 2.0))
+        if isinstance(f, str):
+            m = re.match(r"^(br|pb|b)(\d*(?:\.\d+)?)$", f.strip().lower())
+            if m:
+                steps = float(m.group(2) or "1")
+                return m.group(1), steps * 2.0  # flag unit is whole steps
+    return None
+
+
+def normalized_tracks(spec: dict[str, Any]) -> list[dict[str, Any]]:
+    """Expand patterns/arrangement and resolve tuning/instrument per track."""
+    out: list[dict[str, Any]] = []
+    for tr in spec.get("tracks", []):
+        tuning = resolve_tuning(tr.get("tuning", "standard"))
+        out.append({
+            "name": str(tr.get("name", "Track")),
+            "instrument": resolve_instrument(tr.get("instrument", 27)),
+            "tuning": tuning,  # open-string MIDI, string 1 (high) first
+            "capo": int(tr.get("capo", 0) or 0),
+            "volume": int(tr.get("volume", 104) or 104),
+            "pan": int(tr.get("pan", 64) if tr.get("pan") is not None else 64),
+            "is_percussion": bool(tr.get("is_percussion")),
+            "measures": expand_track_measures(tr),
+        })
+    return out
+
+
+def spec_bar_starts_beats(spec: dict[str, Any], tracks: list[dict[str, Any]]) -> list[float]:
+    """Cumulative bar start positions in beats, honouring time-sig changes."""
+    default_ts = spec.get("time_signature", "4/4")
+    n_bars = max((len(t["measures"]) for t in tracks), default=0)
+    starts: list[float] = []
+    cur_ts = default_ts
+    pos = 0.0
+    ref = tracks[0]["measures"] if tracks else []
+    for i in range(n_bars):
+        if i < len(ref) and ref[i].get("time_signature"):
+            cur_ts = ref[i]["time_signature"]
+        starts.append(pos)
+        num, den = parse_time_sig(cur_ts)
+        pos += num * 4.0 / den
+    return starts
+
+
+def iter_spec_notes(spec: dict[str, Any], tracks: list[dict[str, Any]]):
+    """Yield note dicts: track/bar indices, onset+duration in beats, string,
+    fret (int or 'x'), pitch (None for dead notes), flags."""
+    bar_starts = spec_bar_starts_beats(spec, tracks)
+    for ti, tr in enumerate(tracks):
+        for mi, meas in enumerate(tr["measures"]):
+            t = bar_starts[mi] if mi < len(bar_starts) else mi * 4.0
+            for beat in meas.get("beats", []):
+                dur = beat_duration_beats(beat.get("d", "4"))
+                for entry in beat.get("n", []) or []:
+                    string = int(entry[0])
+                    fret = entry[1]
+                    flags = note_flag_list(entry)
+                    if tr["is_percussion"]:
+                        pitch = int(fret) if isinstance(fret, int) else None
+                    elif fret == "x" or "x" in flags:
+                        pitch = None
+                    elif 1 <= string <= len(tr["tuning"]):
+                        pitch = tr["tuning"][string - 1] + tr["capo"] + int(fret)
+                    else:
+                        continue
+                    yield {
+                        "track": ti, "bar": mi, "onset": t, "dur": dur,
+                        "string": string, "fret": fret, "pitch": pitch,
+                        "flags": flags,
+                    }
+                t += dur
+
+
+def allocate_string_channels(tracks: list[dict[str, Any]]) -> tuple[dict[tuple[int, int], int], list[str]]:
+    """One MIDI channel per (track, string) so string/fret round-trip.
+
+    Channel 9 is GM drums: it is skipped while the total string count fits
+    in the remaining 15 channels. A full 2-guitar + bass score needs all 16,
+    in which case channel 9 is used for one string (correct pitch/string on
+    re-import, drum timbre in naive GM players -- use --track-channels for
+    playback files). Beyond 16 strings channels wrap and string recovery
+    becomes ambiguous; that is reported as a warning, never silent.
+    """
+    warnings: list[str] = []
+    total_strings = sum(1 if t["is_percussion"] else len(t["tuning"]) for t in tracks)
+    pool = [c for c in range(16) if c != 9] if total_strings <= 15 else list(range(16))
+    if total_strings > 16:
+        warnings.append(
+            f"{total_strings} strings exceed 16 MIDI channels; channels wrap and "
+            "string recovery on re-import will be ambiguous for wrapped tracks")
+    elif total_strings == 16:
+        warnings.append(
+            "16 strings use every MIDI channel including ch10 (GM drums); "
+            "one string will sound as drums in naive players (use --track-channels for playback)")
+    mapping: dict[tuple[int, int], int] = {}
+    idx = 0
+    for ti, tr in enumerate(tracks):
+        if tr["is_percussion"]:
+            mapping[(ti, 0)] = 9
+            continue
+        for string in range(1, len(tr["tuning"]) + 1):
+            mapping[(ti, string)] = pool[idx % len(pool)]
+            idx += 1
+    return mapping, warnings
+
+
+def _vlq(value: int) -> bytes:
+    value = max(0, int(value))
+    chunks = [value & 0x7F]
+    value >>= 7
+    while value:
+        chunks.append(0x80 | (value & 0x7F))
+        value >>= 7
+    return bytes(reversed(chunks))
+
+
+def _midi_track_bytes(events: list[tuple[int, int, bytes]]) -> bytes:
+    """events: (tick, order, payload-without-delta) -> MTrk chunk."""
+    events = sorted(events, key=lambda e: (e[0], e[1]))
+    body = bytearray()
+    last = 0
+    for tick, _order, payload in events:
+        body += _vlq(tick - last)
+        body += payload
+        last = tick
+    body += _vlq(0) + b"\xff\x2f\x00"  # end of track
+    return b"MTrk" + len(body).to_bytes(4, "big") + bytes(body)
+
+
+def _meta(kind: int, data: bytes) -> bytes:
+    return b"\xff" + bytes([kind]) + _vlq(len(data)) + data
+
+
+def export_midi(spec: dict[str, Any], string_channels: bool = True) -> tuple[bytes, dict[str, Any]]:
+    """Hand-written Standard MIDI File (format 1, 960 PPQ), zero dependencies."""
+    tracks = normalized_tracks(spec)
+    tempo = float(spec.get("tempo", 120) or 120)
+    bar_starts = spec_bar_starts_beats(spec, tracks)
+    chan_map, warnings = allocate_string_channels(tracks)
+    if not string_channels:
+        chan_map = {(ti, s): (9 if tr["is_percussion"] else [c for c in range(16) if c != 9][ti % 15])
+                    for ti, tr in enumerate(tracks)
+                    for s in range(0, len(tr["tuning"]) + 1)}
+
+    # Conductor track: title, tempo map, time signatures, section markers.
+    conductor: list[tuple[int, int, bytes]] = []
+    title = f"{spec.get('title', 'Untitled')} - {spec.get('artist', '')}".strip(" -")
+    conductor.append((0, 0, _meta(0x03, title.encode("utf-8", "replace"))))
+    cur_tempo = tempo
+    conductor.append((0, 1, _meta(0x51, int(round(60_000_000 / cur_tempo)).to_bytes(3, "big"))))
+    cur_ts = spec.get("time_signature", "4/4")
+    ref_measures = tracks[0]["measures"] if tracks else []
+    seen_sections: set[tuple[int, str]] = set()
+    for mi, meas in enumerate(ref_measures):
+        tick = int(round(bar_starts[mi] * QUARTER_TICKS))
+        if meas.get("time_signature") and meas["time_signature"] != cur_ts:
+            cur_ts = meas["time_signature"]
+            num, den = parse_time_sig(cur_ts)
+            conductor.append((tick, 1, _meta(0x58, bytes([num, int(math.log2(den)), 24, 8]))))
+        if meas.get("tempo") and float(meas["tempo"]) != cur_tempo:
+            cur_tempo = float(meas["tempo"])
+            conductor.append((tick, 1, _meta(0x51, int(round(60_000_000 / cur_tempo)).to_bytes(3, "big"))))
+        section = meas.get("section") or meas.get("marker")
+        if section and (mi, str(section)) not in seen_sections:
+            seen_sections.add((mi, str(section)))
+            conductor.append((tick, 2, _meta(0x06, str(section).encode("utf-8", "replace"))))
+    num, den = parse_time_sig(spec.get("time_signature", "4/4"))
+    conductor.append((0, 1, _meta(0x58, bytes([num, int(math.log2(den)), 24, 8]))))
+
+    notes = list(iter_spec_notes(spec, tracks))
+    # Next onset per (track, string) caps let-ring extension.
+    by_string: dict[tuple[int, int], list[dict[str, Any]]] = {}
+    for n in notes:
+        by_string.setdefault((n["track"], n["string"]), []).append(n)
+    for lst in by_string.values():
+        lst.sort(key=lambda n: n["onset"])
+        for cur, nxt in zip(lst, lst[1:]):
+            cur["next_onset"] = nxt["onset"]
+
+    track_chunks = [_midi_track_bytes(conductor)]
+    exported = 0
+    for ti, tr in enumerate(tracks):
+        events: list[tuple[int, int, bytes]] = []
+        events.append((0, 0, _meta(0x03, tr["name"].encode("utf-8", "replace"))))
+        channels_used = sorted({chan_map[(ti, s)] for s in range(1, len(tr["tuning"]) + 1)}
+                               if not tr["is_percussion"] else {9})
+        for ch in channels_used:
+            if not tr["is_percussion"]:
+                events.append((0, 0, bytes([0xC0 | ch, tr["instrument"] & 0x7F])))
+            events.append((0, 0, bytes([0xB0 | ch, 7, max(0, min(127, tr["volume"]))])))
+            events.append((0, 0, bytes([0xB0 | ch, 10, max(0, min(127, tr["pan"]))])))
+        open_tie: dict[int, dict[str, Any]] = {}  # string -> sounding note record
+        pending_offs: list[tuple[int, int, int]] = []  # (tick, channel, pitch)
+
+        def flush_off(rec: dict[str, Any], end_tick: int) -> None:
+            pending_offs.append((max(end_tick, rec["on_tick"] + 30), rec["channel"], rec["pitch"]))
+
+        for n in [x for x in notes if x["track"] == ti]:
+            on_tick = int(round(n["onset"] * QUARTER_TICKS))
+            dur_ticks = max(30, int(round(n["dur"] * QUARTER_TICKS)))
+            flags = [f for f in n["flags"] if isinstance(f, str)]
+            if "t" in flags and n["string"] in open_tie:
+                rec = open_tie[n["string"]]
+                rec["end_tick"] = on_tick + int(dur_ticks * 0.94)
+                continue
+            if n["string"] in open_tie:
+                rec = open_tie.pop(n["string"])
+                flush_off(rec, min(on_tick, rec["end_tick"]))
+            ch = chan_map[(ti, 0 if tr["is_percussion"] else n["string"])]
+            pitch = n["pitch"]
+            if pitch is None:  # dead/muted: open-string pitch, thud velocity
+                pitch = tr["tuning"][n["string"] - 1] + tr["capo"] if 1 <= n["string"] <= len(tr["tuning"]) else 40
+                vel = 30
+                dur_ticks = min(dur_ticks, QUARTER_TICKS // 8)
+            else:
+                vel = 96
+                if "g" in flags:
+                    vel = 45
+                if "ac" in flags:
+                    vel = 112
+                if "ha" in flags:
+                    vel = 124
+            pitch = max(0, min(127, int(pitch)))
+            end_tick = on_tick + int(dur_ticks * 0.94)
+            if "pm" in flags:
+                end_tick = min(end_tick, on_tick + int(round(0.14 * tempo / 60.0 * QUARTER_TICKS)))
+            if "lr" in flags:
+                ring_end = on_tick + int(dur_ticks * 1.8)
+                if n.get("next_onset") is not None:
+                    ring_end = min(ring_end, int(round(n["next_onset"] * QUARTER_TICKS)) - 10)
+                end_tick = max(end_tick, ring_end)
+            bend = bend_semitones(n["flags"])
+            if bend:
+                kind, semis = bend
+                span = max(60, int(dur_ticks * 0.5))
+                steps = 8
+                for i in range(steps + 1):
+                    frac = i / steps
+                    if kind == "pb":
+                        cur = semis
+                    elif kind == "br":
+                        cur = semis * (frac * 2 if frac < 0.5 else 2 - frac * 2)
+                    else:
+                        cur = semis * frac
+                    val = int(max(0, min(16383, 8192 + cur / 2.0 * 8192)))  # default +-2 st range
+                    tick = on_tick + int(span * frac) if kind != "pb" else on_tick
+                    events.append((tick, 1 if i == 0 else 4,
+                                   bytes([0xE0 | ch, val & 0x7F, (val >> 7) & 0x7F])))
+                events.append((end_tick, 1, bytes([0xE0 | ch, 0x00, 0x40])))  # reset
+            events.append((on_tick, 3, bytes([0x90 | ch, pitch, vel])))
+            open_tie[n["string"]] = {"on_tick": on_tick, "end_tick": end_tick,
+                                     "channel": ch, "pitch": pitch}
+            exported += 1
+        for rec in open_tie.values():
+            flush_off(rec, rec["end_tick"])
+        for tick, ch, pitch in pending_offs:
+            events.append((tick, 2, bytes([0x80 | ch, pitch, 0])))
+        track_chunks.append(_midi_track_bytes(events))
+
+    header = b"MThd" + (6).to_bytes(4, "big") + (1).to_bytes(2, "big") \
+        + len(track_chunks).to_bytes(2, "big") + QUARTER_TICKS.to_bytes(2, "big")
+    stats = {"format": "midi", "notes": exported, "tracks": len(tracks),
+             "string_channels": string_channels, "warnings": warnings}
+    return header + b"".join(track_chunks), stats
+
+
+_PITCH_STEP = [(0, "C", 0), (1, "C", 1), (2, "D", 0), (3, "D", 1), (4, "E", 0),
+               (5, "F", 0), (6, "F", 1), (7, "G", 0), (8, "G", 1), (9, "A", 0),
+               (10, "A", 1), (11, "B", 0)]
+_NOTE_TYPE = {1: "whole", 2: "half", 4: "quarter", 8: "eighth", 16: "16th", 32: "32nd"}
+_KEY_FIFTHS = {
+    "C": (0, "major"), "G": (1, "major"), "D": (2, "major"), "A": (3, "major"),
+    "E": (4, "major"), "B": (5, "major"), "F#": (6, "major"), "F": (-1, "major"),
+    "Bb": (-2, "major"), "Eb": (-3, "major"), "Ab": (-4, "major"), "Db": (-5, "major"),
+    "Am": (0, "minor"), "Em": (1, "minor"), "Bm": (2, "minor"), "F#m": (3, "minor"),
+    "C#m": (4, "minor"), "G#m": (5, "minor"), "Dm": (-1, "minor"), "Gm": (-2, "minor"),
+    "Cm": (-3, "minor"), "Fm": (-4, "minor"), "Bbm": (-5, "minor"),
+}
+_CHORD_KIND = [
+    (r"^maj7", "major-seventh"), (r"^M7", "major-seventh"), (r"^m7b5", "half-diminished"),
+    (r"^ø", "half-diminished"), (r"^dim7", "diminished-seventh"), (r"^dim", "diminished"),
+    (r"^aug", "augmented"), (r"^mMaj7", "major-minor"), (r"^m7", "minor-seventh"),
+    (r"^m6", "minor-sixth"), (r"^m9", "minor-ninth"), (r"^m11", "minor-11th"),
+    (r"^m", "minor"), (r"^7sus4", "suspended-fourth"), (r"^sus4", "suspended-fourth"),
+    (r"^sus2", "suspended-second"), (r"^sus", "suspended-fourth"),
+    (r"^add9", "major"), (r"^6/9", "major-sixth"), (r"^6", "major-sixth"),
+    (r"^9", "dominant-ninth"), (r"^11", "dominant-11th"), (r"^13", "dominant-13th"),
+    (r"^7", "dominant"), (r"^5", "power"), (r"^$", "major"),
+]
+
+
+def parse_chord_label(label: str) -> dict[str, Any] | None:
+    """'F#m7/G#' -> root/alter/kind/bass for MusicXML <harmony>."""
+    m = re.match(r"^([A-G])([#b]?)([^/]*)(?:/([A-G])([#b]?))?$", str(label).strip())
+    if not m:
+        return None
+    root, alter_s, suffix, bass, bass_alter_s = m.groups()
+    alter = {"#": 1, "b": -1, "": 0}[alter_s]
+    kind = "other"
+    for pat, name in _CHORD_KIND:
+        if re.match(pat, suffix):
+            kind = name
+            break
+    out: dict[str, Any] = {"root": root, "alter": alter, "kind": kind, "text": str(label)}
+    if bass:
+        out["bass"] = bass
+        out["bass_alter"] = {"#": 1, "b": -1, "": 0}[bass_alter_s]
+    return out
+
+
+def export_musicxml(spec: dict[str, Any], include_confidence: bool = False) -> tuple[str, dict[str, Any]]:
+    """Hand-written MusicXML 4.0 partwise score, TAB staff, zero dependencies."""
+    import xml.etree.ElementTree as ET
+
+    tracks = normalized_tracks(spec)
+    tempo = float(spec.get("tempo", 120) or 120)
+    div = 24  # divisions per quarter: dotted + triplet durations stay integral
+    chan_map, warnings = allocate_string_channels(tracks)
+
+    score = ET.Element("score-partwise", {"version": "4.0"})
+    work = ET.SubElement(score, "work")
+    ET.SubElement(work, "work-title").text = str(spec.get("title", "Untitled"))
+    ident = ET.SubElement(score, "identification")
+    if spec.get("artist"):
+        ET.SubElement(ident, "creator", {"type": "composer"}).text = str(spec["artist"])
+    encoding = ET.SubElement(ident, "encoding")
+    ET.SubElement(encoding, "software").text = "ai-guitar-tab gp_tool export"
+    part_list = ET.SubElement(score, "part-list")
+    for ti, tr in enumerate(tracks):
+        sp = ET.SubElement(part_list, "score-part", {"id": f"P{ti + 1}"})
+        ET.SubElement(sp, "part-name").text = tr["name"]
+        midi_inst = ET.SubElement(sp, "midi-instrument", {"id": f"P{ti + 1}-I1"})
+        first_ch = chan_map.get((ti, 1), 0)
+        ET.SubElement(midi_inst, "midi-channel").text = str(first_ch + 1)
+        ET.SubElement(midi_inst, "midi-program").text = str(tr["instrument"] + 1)
+
+    exported = 0
+    harmony_count = 0
+    for ti, tr in enumerate(tracks):
+        nstr = len(tr["tuning"])
+        part = ET.SubElement(score, "part", {"id": f"P{ti + 1}"})
+        cur_ts = spec.get("time_signature", "4/4")
+        for mi, meas in enumerate(tr["measures"]):
+            measure = ET.SubElement(part, "measure", {"number": str(mi + 1)})
+            ts_changed = bool(meas.get("time_signature")) and meas["time_signature"] != cur_ts
+            if meas.get("time_signature"):
+                cur_ts = meas["time_signature"]
+            if mi == 0 or ts_changed:
+                attr = ET.SubElement(measure, "attributes")
+                if mi == 0:
+                    ET.SubElement(attr, "divisions").text = str(div)
+                    fifths, mode = _KEY_FIFTHS.get(str(spec.get("key", "C")).strip(), (0, "major"))
+                    key_el = ET.SubElement(attr, "key")
+                    ET.SubElement(key_el, "fifths").text = str(fifths)
+                    ET.SubElement(key_el, "mode").text = mode
+                num, den = parse_time_sig(cur_ts)
+                time_el = ET.SubElement(attr, "time")
+                ET.SubElement(time_el, "beats").text = str(num)
+                ET.SubElement(time_el, "beat-type").text = str(den)
+                if mi == 0:
+                    clef = ET.SubElement(attr, "clef")
+                    ET.SubElement(clef, "sign").text = "TAB"
+                    ET.SubElement(clef, "line").text = str(max(1, nstr - 1))
+                    sd = ET.SubElement(attr, "staff-details")
+                    ET.SubElement(sd, "staff-lines").text = str(nstr)
+                    if tr["capo"]:
+                        ET.SubElement(sd, "capo").text = str(tr["capo"])
+                    for line in range(1, nstr + 1):  # line 1 = bottom = lowest string
+                        open_pitch = tr["tuning"][nstr - line]
+                        st = ET.SubElement(sd, "staff-tuning", {"line": str(line)})
+                        _, step, alter = _PITCH_STEP[open_pitch % 12]
+                        ET.SubElement(st, "tuning-step").text = step
+                        if alter:
+                            ET.SubElement(st, "tuning-alter").text = str(alter)
+                        ET.SubElement(st, "tuning-octave").text = str(open_pitch // 12 - 1)
+            if mi == 0 and ti == 0 or meas.get("tempo"):
+                m_tempo = float(meas.get("tempo", tempo))
+                direction = ET.SubElement(measure, "direction", {"placement": "above"})
+                dt = ET.SubElement(direction, "direction-type")
+                metro = ET.SubElement(dt, "metronome")
+                ET.SubElement(metro, "beat-unit").text = "quarter"
+                ET.SubElement(metro, "per-minute").text = f"{m_tempo:g}"
+                ET.SubElement(direction, "sound", {"tempo": f"{m_tempo:g}"})
+            section = meas.get("section") or meas.get("marker")
+            if section:
+                direction = ET.SubElement(measure, "direction", {"placement": "above"})
+                dt = ET.SubElement(direction, "direction-type")
+                ET.SubElement(dt, "rehearsal").text = str(section)
+            if include_confidence and meas.get("confidence") is not None:
+                direction = ET.SubElement(measure, "direction", {"placement": "below"})
+                dt = ET.SubElement(direction, "direction-type")
+                ET.SubElement(dt, "words").text = f"confidence: {float(meas['confidence']):.2f}"
+            for beat in meas.get("beats", []):
+                val, is_dotted, enters, times = parse_duration_spec(beat.get("d", "4"))
+                dur_div = int(round(beat_duration_beats(beat.get("d", "4")) * div))
+                if beat.get("chord"):
+                    parsed = parse_chord_label(str(beat["chord"]))
+                    if parsed:
+                        harmony_count += 1
+                        harm = ET.SubElement(measure, "harmony")
+                        root_el = ET.SubElement(harm, "root")
+                        ET.SubElement(root_el, "root-step").text = parsed["root"]
+                        if parsed["alter"]:
+                            ET.SubElement(root_el, "root-alter").text = str(parsed["alter"])
+                        ET.SubElement(harm, "kind", {"text": parsed["text"]}).text = parsed["kind"]
+                        if parsed.get("bass"):
+                            bass_el = ET.SubElement(harm, "bass")
+                            ET.SubElement(bass_el, "bass-step").text = parsed["bass"]
+                            if parsed["bass_alter"]:
+                                ET.SubElement(bass_el, "bass-alter").text = str(parsed["bass_alter"])
+                entries = beat.get("n", []) or []
+                if not entries:
+                    note = ET.SubElement(measure, "note")
+                    ET.SubElement(note, "rest")
+                    ET.SubElement(note, "duration").text = str(dur_div)
+                    ET.SubElement(note, "voice").text = "1"
+                    ET.SubElement(note, "type").text = _NOTE_TYPE[val]
+                    if is_dotted:
+                        ET.SubElement(note, "dot")
+                    if enters != 1:
+                        tm = ET.SubElement(note, "time-modification")
+                        ET.SubElement(tm, "actual-notes").text = str(enters)
+                        ET.SubElement(tm, "normal-notes").text = str(times)
+                    continue
+                for ni, entry in enumerate(entries):
+                    string, fret = int(entry[0]), entry[1]
+                    flags = note_flag_list(entry)
+                    flag_strs = [f for f in flags if isinstance(f, str)]
+                    dead = fret == "x" or "x" in flag_strs
+                    if tr["is_percussion"]:
+                        pitch = int(fret) if isinstance(fret, int) else 40
+                    elif dead:
+                        pitch = tr["tuning"][string - 1] + tr["capo"]
+                    else:
+                        pitch = tr["tuning"][string - 1] + tr["capo"] + int(fret)
+                    note = ET.SubElement(measure, "note")
+                    if ni > 0:
+                        ET.SubElement(note, "chord")
+                    pitch_el = ET.SubElement(note, "pitch")
+                    _, step, alter = _PITCH_STEP[pitch % 12]
+                    ET.SubElement(pitch_el, "step").text = step
+                    if alter:
+                        ET.SubElement(pitch_el, "alter").text = str(alter)
+                    ET.SubElement(pitch_el, "octave").text = str(pitch // 12 - 1)
+                    ET.SubElement(note, "duration").text = str(dur_div)
+                    if "t" in flag_strs:
+                        ET.SubElement(note, "tie", {"type": "stop"})
+                    ET.SubElement(note, "voice").text = "1"
+                    ET.SubElement(note, "type").text = _NOTE_TYPE[val]
+                    if is_dotted:
+                        ET.SubElement(note, "dot")
+                    if enters != 1:
+                        tm = ET.SubElement(note, "time-modification")
+                        ET.SubElement(tm, "actual-notes").text = str(enters)
+                        ET.SubElement(tm, "normal-notes").text = str(times)
+                    if dead:
+                        ET.SubElement(note, "notehead").text = "x"
+                    notations = ET.SubElement(note, "notations")
+                    if "t" in flag_strs:
+                        ET.SubElement(notations, "tied", {"type": "stop"})
+                    tech = ET.SubElement(notations, "technical")
+                    ET.SubElement(tech, "string").text = str(string)
+                    ET.SubElement(tech, "fret").text = str(0 if dead else fret)
+                    bend = bend_semitones(flags)
+                    if bend:
+                        bend_el = ET.SubElement(tech, "bend")
+                        ET.SubElement(bend_el, "bend-alter").text = f"{bend[1]:g}"
+                        if bend[0] == "br":
+                            ET.SubElement(bend_el, "release")
+                        if bend[0] == "pb":
+                            ET.SubElement(bend_el, "pre-bend")
+                    if "st" in flag_strs or "ac" in flag_strs or "ha" in flag_strs:
+                        artic = ET.SubElement(notations, "articulations")
+                        if "st" in flag_strs:
+                            ET.SubElement(artic, "staccato")
+                        if "ac" in flag_strs or "ha" in flag_strs:
+                            ET.SubElement(artic, "accent")
+                    exported += 1
+    ET.indent(score, space=" ")
+    body = ET.tostring(score, encoding="unicode")
+    text = ('<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<!DOCTYPE score-partwise PUBLIC "-//Recordare//DTD MusicXML 4.0 Partwise//EN" '
+            '"http://www.musicxml.org/dtds/partwise.dtd">\n' + body + "\n")
+    stats = {"format": "musicxml", "notes": exported, "tracks": len(tracks),
+             "harmony_labels": harmony_count, "warnings": warnings}
+    return text, stats
+
+
+def _midi_pitch_name(pitch: int) -> str:
+    _, step, alter = _PITCH_STEP[pitch % 12]
+    return f"{step}{'#' if alter else ''}{pitch // 12 - 1}"
+
+
+def export_alphatex(spec: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """alphaTex text for alphaTab players. Chord labels and bend detail have
+    no verified alphaTex encoding here, so they are emitted as comments."""
+    tracks = normalized_tracks(spec)
+    tempo = float(spec.get("tempo", 120) or 120)
+    num, den = parse_time_sig(spec.get("time_signature", "4/4"))
+    lines = [
+        f'\\title "{spec.get("title", "Untitled")}"',
+        f'\\artist "{spec.get("artist", "")}"',
+        f"\\tempo {tempo:g}",
+        f"\\ts ({num} {den})",
+        "// exported by ai-guitar-tab gp_tool; chord labels/bends in comments",
+    ]
+    exported = 0
+    bend_dropped = 0
+    for tr in tracks:
+        lines.append(f'\\track "{tr["name"]}"')
+        tuning_names = " ".join(_midi_pitch_name(p) for p in tr["tuning"])
+        lines.append(f"\\tuning ({tuning_names})")
+        lines.append(f"\\instrument {tr['instrument']}")
+        if tr["capo"]:
+            lines.append(f"// capo: {tr['capo']} (fret numbers are relative to capo)")
+        for mi, meas in enumerate(tr["measures"]):
+            beat_toks: list[str] = []
+            chord_comments: list[str] = []
+            beat_pos = 0.0
+            for beat in meas.get("beats", []):
+                val, is_dotted, enters, _times = parse_duration_spec(beat.get("d", "4"))
+                effects = []
+                if is_dotted:
+                    effects.append("d")
+                if enters == 3:
+                    effects.append("tu 3")
+                eff = "{" + " ".join(effects) + "}" if effects else ""
+                if beat.get("chord"):
+                    chord_comments.append(f"// bar {mi + 1} beat {beat_pos + 1:g} chord: {beat['chord']}")
+                entries = beat.get("n", []) or []
+                if not entries:
+                    beat_toks.append(f"r.{val}{eff}")
+                else:
+                    toks = []
+                    for entry in entries:
+                        string, fret = int(entry[0]), entry[1]
+                        flags = note_flag_list(entry)
+                        if bend_semitones(flags):
+                            bend_dropped += 1
+                        toks.append(f"{fret}.{string}")
+                        exported += 1
+                    if len(toks) == 1:
+                        beat_toks.append(f"{toks[0]}.{val}{eff}")
+                    else:
+                        beat_toks.append("(" + " ".join(toks) + f").{val}{eff}")
+                beat_pos += beat_duration_beats(beat.get("d", "4"))
+            lines.extend(chord_comments)
+            section = meas.get("section") or meas.get("marker")
+            prefix = f'\\section "{section}" ' if section else ""
+            lines.append(prefix + " ".join(beat_toks) + " |")
+    warnings = []
+    if bend_dropped:
+        warnings.append(f"{bend_dropped} bend(s) not representable in exported alphaTex subset")
+    stats = {"format": "alphatex", "notes": exported, "tracks": len(tracks), "warnings": warnings}
+    return "\n".join(lines) + "\n", stats
+
+
+# ============================================================================
 # CLI Subcommands
 # ============================================================================
 
@@ -1872,8 +2482,36 @@ def cmd_verify(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_export(args: argparse.Namespace) -> int:
+    spec = load_spec_any(Path(args.file))
+    formats = ["midi", "musicxml", "alphatex"] if args.format == "all" else [args.format]
+    suffixes = {"midi": ".mid", "musicxml": ".musicxml", "alphatex": ".atex"}
+    results = []
+    for fmt in formats:
+        if fmt == "midi":
+            payload, stats = export_midi(spec, string_channels=not args.track_channels)
+        elif fmt == "musicxml":
+            payload, stats = export_musicxml(spec, include_confidence=args.include_confidence)
+        else:
+            payload, stats = export_alphatex(spec)
+        out_p = Path(args.out)
+        if len(formats) > 1:
+            stem = out_p.with_suffix("") if out_p.suffix.lower() in suffixes.values() else out_p
+            out_p = stem.with_suffix(suffixes[fmt])
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(payload, bytes):
+            out_p.write_bytes(payload)
+        else:
+            out_p.write_text(payload, encoding="utf-8")
+        stats["path"] = str(out_p)
+        stats["bytes"] = out_p.stat().st_size
+        results.append(stats)
+    print(json.dumps({"exports": results}, ensure_ascii=False))
+    return 0
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Guitar Pro 5 (.gp5) inspect/ascii/build/validate/render/verify toolkit")
+    parser = argparse.ArgumentParser(description="Guitar Pro 5 (.gp5) inspect/ascii/build/validate/render/verify/export/preview/practice toolkit")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_ins = sub.add_parser("inspect", help="Inspect a .gp3/.gp4/.gp5 file and optionally export tab.json")
@@ -1924,6 +2562,17 @@ def main() -> int:
     p_ver.add_argument("--reverb-mix", type=float, default=0.18, help="Simple reverb mix applied to synth before scoring (0=off, default 0.18)")
     p_ver.add_argument("--json", action="store_true")
     p_ver.set_defaults(func=cmd_verify)
+
+    p_exp = sub.add_parser("export", help="Export MIDI (string-per-channel) / MusicXML / alphaTex from .gp5 or tab.json")
+    p_exp.add_argument("file", help=".gp5 or tab.json")
+    p_exp.add_argument("--format", choices=["midi", "musicxml", "alphatex", "all"], default="all")
+    p_exp.add_argument("-o", "--out", required=True,
+                       help="Output path (single format) or filename stem (format=all)")
+    p_exp.add_argument("--track-channels", action="store_true",
+                       help="MIDI: one channel per track for playback (string/fret no longer recoverable)")
+    p_exp.add_argument("--include-confidence", action="store_true",
+                       help="MusicXML: emit per-measure confidence as direction words (non-standard)")
+    p_exp.set_defaults(func=cmd_export)
 
     args = parser.parse_args()
     return args.func(args)
