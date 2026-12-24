@@ -283,6 +283,185 @@ def _legacy_stem_cache_dir(audio_path: Path, model: str) -> Path:
     return CACHE_ROOT / f"{safe_slug(audio_path.stem)}_{fp}"
 
 
+ROFORMER_KIM_MODEL = "vocals_mel_band_roformer.ckpt"
+ROFORMER_SW_MODEL = "BS-Roformer-SW.ckpt"
+ROFORMER_CASCADE_MODEL = "kim_to_bs_sw"
+
+
+def _resolve_roformer_model_dir() -> Path:
+    """Resolve local model cache directory for RoFormer weights.
+    Order: AI_GUITAR_TAB_ROFORMER_DIR env -> existing .cache/exp_gpu_sep/models
+    -> .cache/models/audio-separator."""
+    env_dir = os.environ.get("AI_GUITAR_TAB_ROFORMER_DIR")
+    if env_dir:
+        return Path(env_dir).expanduser().resolve()
+    exp_dir = CACHE_ROOT.parent / "exp_gpu_sep" / "models"
+    if exp_dir.exists() and (exp_dir / ROFORMER_KIM_MODEL).exists():
+        return exp_dir
+    return CACHE_ROOT.parent / "models" / "audio-separator"
+
+
+def _roformer_cascade_available() -> tuple[bool, str]:
+    """Return (available, reason) for auto-selecting roformer-cascade."""
+    try:
+        import torch
+    except ImportError:
+        return False, "torch is not installed"
+    if not torch.cuda.is_available():
+        return False, "CUDA GPU unavailable (roformer-cascade is GPU-only by default)"
+    try:
+        import audio_separator.separator  # noqa: F401
+    except ImportError:
+        return False, "audio-separator is not installed"
+    return True, "ok"
+
+
+def _resolve_separation_backend(backend: str, model: str) -> tuple[str, str]:
+    """Resolve backend='auto' to 'roformer-cascade' when CUDA + audio-separator
+    are available, otherwise fall back loudly to 'demucs' (htdemucs_6s)."""
+    if backend == "auto":
+        ok, reason = _roformer_cascade_available()
+        if ok:
+            resolved_model = ROFORMER_CASCADE_MODEL if model in ("htdemucs_6s", "auto", ROFORMER_CASCADE_MODEL) else model
+            return "roformer-cascade", resolved_model
+        print(f"[audio_prep] NOTE: backend=auto falling back to demucs ({reason}).", file=sys.stderr)
+        resolved_model = "htdemucs_6s" if model in ("auto", ROFORMER_CASCADE_MODEL) else model
+        return "demucs", resolved_model
+    if backend == "roformer-cascade":
+        resolved_model = ROFORMER_CASCADE_MODEL if model in ("htdemucs_6s", "auto") else model
+        return "roformer-cascade", resolved_model
+    return backend, model
+
+
+def _separate_roformer_cascade(
+    audio_path: Path,
+    cache_dir: Path,
+    wanted: list[str],
+    stems: str,
+    device: str,
+) -> dict[str, Any]:
+    """Run two-stage Kim Mel-Band RoFormer -> BS-RoFormer-SW cascade with VRAM
+    cleanup between passes. Preserves stereo 44.1 kHz WAV stems."""
+    import gc
+    import shutil
+    try:
+        import torch
+        from audio_separator.separator import Separator
+    except ImportError as exc:
+        raise RuntimeError(
+            "backend=roformer-cascade requires python-audio-separator and PyTorch. "
+            "Install safely without clobbering CUDA torch: "
+            "pip install --no-deps audio-separator\n" + eb.BACKENDS["roformer-cascade"].guidance
+        ) from exc
+
+    if device == "cpu":
+        print("[RoFormer] WARNING: running roformer-cascade on CPU is extremely slow "
+              "(tens of minutes per song). Consider --backend demucs on CPU.", file=sys.stderr)
+
+    print("[RoFormer] License notice: Kim Mel-Band RoFormer (MIT) + BS-RoFormer-SW "
+          "(UNKNOWN license; weights never bundled, user-downloaded).", file=sys.stderr)
+
+    model_dir = _resolve_roformer_model_dir()
+    model_dir.mkdir(parents=True, exist_ok=True)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    use_autocast = bool(torch.cuda.is_available() and device != "cpu")
+    ffmpeg, _ = ensure_ffmpeg()
+    ffmpeg_dir = str(Path(ffmpeg).resolve().parent)
+    old_path = os.environ.get("PATH", "")
+    if ffmpeg_dir not in old_path:
+        os.environ["PATH"] = ffmpeg_dir + os.pathsep + old_path
+
+    t0 = time.time()
+    saved_stems: dict[str, str] = {}
+    with tempfile.TemporaryDirectory(prefix="gtab_roformer_") as tmp:
+        kim_dir = Path(tmp) / "kim"
+        sw_dir = Path(tmp) / "sw"
+        kim_dir.mkdir()
+        sw_dir.mkdir()
+
+        print(f"[RoFormer 1/2] Separating vocals via {ROFORMER_KIM_MODEL} "
+              f"(model_dir={model_dir}, autocast={use_autocast})...", file=sys.stderr)
+        sep1 = Separator(
+            output_dir=str(kim_dir),
+            model_file_dir=str(model_dir),
+            output_format="WAV",
+            use_autocast=use_autocast,
+        )
+        sep1.load_model(model_filename=ROFORMER_KIM_MODEL)
+        out1 = [Path(p) if Path(p).is_absolute() else (kim_dir / p)
+                for p in sep1.separate(str(audio_path))]
+        inst_wav = None
+        voc_wav = None
+        for p in out1:
+            low = p.name.lower()
+            if "(other)" in low or "(instrumental)" in low or "(no vocals)" in low:
+                inst_wav = p
+            elif "(vocals)" in low:
+                voc_wav = p
+        if inst_wav is None or not inst_wav.exists():
+            raise RuntimeError(f"Kim pass did not emit an instrumental WAV (got: {[p.name for p in out1]})")
+
+        del sep1
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+        print(f"[RoFormer 2/2] Separating 6 stems via {ROFORMER_SW_MODEL}...", file=sys.stderr)
+        sep2 = Separator(
+            output_dir=str(sw_dir),
+            model_file_dir=str(model_dir),
+            output_format="WAV",
+            use_autocast=use_autocast,
+        )
+        sep2.load_model(model_filename=ROFORMER_SW_MODEL)
+        out2 = [Path(p) if Path(p).is_absolute() else (sw_dir / p)
+                for p in sep2.separate(str(inst_wav))]
+
+        del sep2
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+        found: dict[str, Path] = {}
+        if voc_wav and voc_wav.exists():
+            found["vocals"] = voc_wav
+        for p in out2:
+            low = p.name.lower()
+            for stem_name in ALL_STEMS:
+                if stem_name == "vocals" and "vocals" in found:
+                    continue
+                if f"({stem_name})" in low:
+                    found[stem_name] = p
+                    break
+
+        for stem_name in ALL_STEMS:
+            if stems != "all" and stem_name not in wanted:
+                continue
+            src = found.get(stem_name)
+            if src and src.exists():
+                dst = cache_dir / f"{stem_name}.wav"
+                shutil.move(str(src), str(dst))
+                saved_stems[stem_name] = str(dst)
+
+    if "guitar" not in saved_stems and (stems == "all" or "guitar" in wanted):
+        raise RuntimeError(f"roformer-cascade produced no guitar stem in {cache_dir}")
+
+    return {
+        "source_file": str(audio_path),
+        "model": ROFORMER_CASCADE_MODEL,
+        "backend": "roformer-cascade",
+        "models": [ROFORMER_KIM_MODEL, ROFORMER_SW_MODEL],
+        "weights_license": eb.BACKENDS["roformer-cascade"].weights_license,
+        "device": "cuda" if (torch.cuda.is_available() and device != "cpu") else "cpu",
+        "gpu_name": torch.cuda.get_device_name(0) if (torch.cuda.is_available() and device != "cpu") else None,
+        "elapsed_sec": round(time.time() - t0, 2),
+        "cached": False,
+        "output_dir": str(cache_dir),
+        "stems": saved_stems,
+    }
+
+
 def find_or_separate_stems(
     audio_path: Path,
     stems: str = DEFAULT_STEMS,
@@ -294,11 +473,11 @@ def find_or_separate_stems(
     overlap: float = 0.25,
     force: bool = False,
 ) -> dict[str, Any]:
-    """Reuse existing stem cache under .cache/stems/ or run built-in Demucs
-    (CUDA/MPS/CPU) separation. ``segment=None`` uses the model's native
-    segment length (htdemucs_6s: 7.8s; the old hard-coded 7.0 measured
-    no better)."""
+    """Reuse existing stem cache under .cache/stems/ or run separation
+    (`demucs`, `roformer-cascade`, `external`, or `auto`). ``segment=None``
+    uses the model's native segment length (htdemucs_6s: 7.8s)."""
     audio_path = audio_path.resolve()
+    backend, model = _resolve_separation_backend(backend, model)
     cache_dir = stem_cache_dir(audio_path, model, backend, shifts, overlap, segment)
     manifest_path = cache_dir / "manifest.json"
 
@@ -331,6 +510,14 @@ def find_or_separate_stems(
                 manifest["cached"] = True
                 manifest["adopted_legacy_cache"] = True
                 return manifest
+
+    if backend == "roformer-cascade":
+        manifest = _separate_roformer_cascade(audio_path, cache_dir, wanted, stems, device)
+        manifest["shifts"] = shifts
+        manifest["overlap"] = overlap
+        manifest["segment"] = segment
+        manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+        return manifest
 
     if backend == "external":
         # External separator interface (e.g. BS-RoFormer via audio-separator):
@@ -2109,15 +2296,20 @@ def main() -> int:
     p_sep.add_argument("--overlap", type=float, default=0.25,
                        help="Demucs chunk overlap fraction (default 0.25; 0.5 ~1.7x cost, marginal gain)")
     p_sep.add_argument("--no-cache", action="store_true", help="Force re-separation ignoring cache")
-    p_sep.add_argument("--backend", default="demucs", choices=["demucs", "external"],
-                       help="external = AI_GUITAR_TAB_SEPARATOR_CMD template (e.g. RoFormer), no bundled weights")
+    p_sep.add_argument("--backend", default="auto",
+                       choices=["auto", "roformer-cascade", "demucs", "external"],
+                       help="auto (default): roformer-cascade (Kim -> BS-RoFormer-SW) when CUDA + audio-separator are available, else demucs; "
+                            "external = AI_GUITAR_TAB_SEPARATOR_CMD template, no bundled weights")
 
     p_ana = sub.add_parser("analyze", help="Separate (cached) and analyze BPM, beat grid, key, chords & structure")
     p_ana.add_argument("audio", help="Path to source song (.flac, .mp3, .wav)")
-    p_ana.add_argument("--stems-dir", help="Optional existing Demucs stems cache directory")
+    p_ana.add_argument("--stems-dir", help="Optional existing Demucs/RoFormer stems cache directory")
     p_ana.add_argument("--bpm", type=float, help="Override BPM instead of auto-detecting")
     p_ana.add_argument("--beats-per-bar", type=int, default=4, help="Time signature numerator (default: 4)")
-    p_ana.add_argument("--no-separate", action="store_true", help="Analyze input audio directly without Demucs")
+    p_ana.add_argument("--no-separate", action="store_true", help="Analyze input audio directly without separation")
+    p_ana.add_argument("--backend", default="auto",
+                       choices=["auto", "roformer-cascade", "demucs", "external"],
+                       help="Separation backend (default: auto -> roformer-cascade on CUDA with audio-separator, else demucs)")
     p_ana.add_argument("--shifts", type=int, default=1, help="Demucs shifts (separation cache key includes it)")
     p_ana.add_argument("--overlap", type=float, default=0.25, help="Demucs overlap (separation cache key includes it)")
     p_ana.add_argument("--segment", type=float, default=None, help="Demucs segment seconds (default: model native)")
@@ -2203,6 +2395,7 @@ def main() -> int:
         shifts=args.shifts,
         overlap=args.overlap,
         segment=args.segment,
+        backend=args.backend,
         beat_backend=args.beat_backend,
         beat_checkpoint=args.beat_checkpoint,
         beat_device=args.beat_device,

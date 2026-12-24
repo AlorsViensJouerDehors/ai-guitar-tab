@@ -59,6 +59,21 @@ class TestCacheKey(unittest.TestCase):
                 ap.find_or_separate_stems(self.audio, stems="guitar",
                                           backend="external")
 
+    def test_auto_backend_resolution_and_registry(self):
+        import external_backend as eb
+        self.assertIn("roformer-cascade", eb.BACKENDS)
+        self.assertIn("unknown", eb.BACKENDS["roformer-cascade"].weights_license.lower())
+        with mock.patch.object(ap, "_roformer_cascade_available", return_value=(True, "ok")):
+            b, m = ap._resolve_separation_backend("auto", "htdemucs_6s")
+            self.assertEqual((b, m), ("roformer-cascade", ap.ROFORMER_CASCADE_MODEL))
+        with mock.patch.object(ap, "_roformer_cascade_available", return_value=(False, "no cuda")):
+            b, m = ap._resolve_separation_backend("auto", "htdemucs_6s")
+            self.assertEqual((b, m), ("demucs", "htdemucs_6s"))
+        # Different backend produces distinct cache key
+        d_key = ap.stem_cache_dir(self.audio, "htdemucs_6s", backend="demucs")
+        r_key = ap.stem_cache_dir(self.audio, ap.ROFORMER_CASCADE_MODEL, backend="roformer-cascade")
+        self.assertNotEqual(d_key, r_key)
+
 
 if __name__ == "__main__":
     unittest.main()

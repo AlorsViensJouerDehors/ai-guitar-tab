@@ -89,6 +89,9 @@ def main() -> int:
     parser.add_argument("--verify-bars", default="1-16", help="Bar range for A/B preview & verification (default: 1-16)")
     parser.add_argument("--ascii-bars", default="1-8", help="Bar range to print as ASCII preview (default: 1-8)")
     parser.add_argument("--bass", action="store_true", help="Also auto-transcribe bass.wav as a second draft")
+    parser.add_argument("--backend", default="auto",
+                        choices=["auto", "roformer-cascade", "demucs", "external"],
+                        help="Separation backend passed to audio_prep analyze (default: auto -> roformer-cascade on CUDA with audio-separator, else demucs)")
     parser.add_argument("--shifts", type=int, default=1, help="Demucs shifts (part of separation cache key)")
     parser.add_argument("--overlap", type=float, default=0.25, help="Demucs overlap (part of separation cache key)")
     args = parser.parse_args()
@@ -120,6 +123,7 @@ def main() -> int:
 
     # 1. Audio prep (separation + beat/key/structure)
     prep_cmd = [py, str(SCRIPT_DIR / "audio_prep.py"), "analyze", str(audio_path), "--beats-per-bar", str(args.beats_per_bar),
+                "--backend", args.backend,
                 "--shifts", str(args.shifts), "--overlap", str(args.overlap),
                 "--beat-backend", args.beat_backend,
                 "--beat-checkpoint", args.beat_checkpoint,

@@ -78,6 +78,19 @@ BACKENDS: dict[str, BackendInfo] = {
             "ONNX files in danmor/guitab are a third-party conversion (still "
             "MIT), not an official CPJKU release."
         )),
+    "roformer-cascade": BackendInfo(
+        "roformer-cascade", "separate", "MIT (audio-separator)",
+        "Kim Mel-Band RoFormer: MIT; BS-RoFormer-SW: unknown/no license declared (jarredou)",
+        guidance=(
+            "Two-stage RoFormer cascade (Pass 1: vocals_mel_band_roformer.ckpt [MIT] "
+            "-> Pass 2: BS-Roformer-SW.ckpt [UNKNOWN license; original uploader jarredou "
+            "deleted account]). Weights are NEVER bundled in this repo and auto-download "
+            "on first use via user-installed python-audio-separator. Assess licensing risk "
+            "before any commercial or redistribution use. To avoid overwriting CUDA PyTorch "
+            "on Windows/Linux, install with: pip install --no-deps audio-separator "
+            "(plus rotary-embedding-torch/einops/ml-collections/beartype if missing). "
+            "Set AI_GUITAR_TAB_ROFORMER_DIR to reuse a custom local model directory."
+        )),
     "external": BackendInfo(
         "external", "transcribe", "user-supplied", "user-supplied",
         guidance=(
