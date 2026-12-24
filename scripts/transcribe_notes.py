@@ -210,6 +210,50 @@ def fold_bass_octaves(events: list[dict[str, Any]],
         out.append(e)
     return out
 
+
+def bass_draft_guardrail(events: list[dict[str, Any]], n_bars: int,
+                         density_max: float = 6.0,
+                         pitch_max: int = 60) -> dict[str, Any]:
+    """Sanity warnings for a bass draft. WARNINGS ONLY -- never edits
+    notes (fold_bass_octaves is the separate, pre-existing correction).
+
+    Motivation: no licence-clean bass transcription model exists and
+    the current Basic Pitch bass draft has never been independently
+    verified (the one finished bass track adopted its draft almost
+    verbatim, so draft-vs-final F1 is circular). Cheap tripwires beat
+    silent trust: corn wave's bass draft ran 6.75 notes/bar with top
+    pitch 62 (vs ruchang 3.31/bar, top 57) -- either a genuinely busy
+    line or guitar bleed transcribed as bass. >6 notes/bar or any
+    pitch >60 (above middle C, well into guitar register)
+    asks a human/agent to check before adopting the draft."""
+    n_bars = max(1, int(n_bars))
+    pitches = [int(e["pitch"]) for e in events]
+    density = len(events) / n_bars
+    warnings: list[str] = []
+    if not events:
+        warnings.append("bass draft is empty: check stem/engine before "
+                        "adopting")
+    if density > density_max:
+        warnings.append(
+            f"bass draft density {density:.2f} notes/bar > {density_max:g}: "
+            "unusually busy for bass -- check for guitar bleed / ghost "
+            "notes before adopting")
+    if pitches and max(pitches) > pitch_max:
+        n_high = sum(1 for p_ in pitches if p_ > pitch_max)
+        warnings.append(
+            f"bass draft top pitch {max(pitches)} > {pitch_max} "
+            f"({n_high} note(s) above): suspect guitar bleed or octave-up "
+            "errors -- verify register by ear/probe")
+    return {
+        "notes": len(events),
+        "bars": n_bars,
+        "notes_per_bar": round(density, 2),
+        "pitch_min": min(pitches) if pitches else None,
+        "pitch_max": max(pitches) if pitches else None,
+        "pitch_median": (int(np.median(pitches)) if pitches else None),
+        "warnings": warnings,
+    }
+
 def segment_f0_notes(f0: np.ndarray, conf: np.ndarray,
                      times: np.ndarray) -> list[dict[str, Any]]:
     """Segment a monophonic F0 track into notes (conf>0.45 voiced,
@@ -1030,7 +1074,14 @@ def main() -> int:
         rp.parent.mkdir(parents=True, exist_ok=True)
         rp.write_text(json.dumps(cleaned, ensure_ascii=False, indent=2), encoding="utf-8")
 
+    bass_guardrail = None
     if "bass" in args.tuning:
+        bar_dur_g = (60.0 / float(bpm)) * args.beats_per_bar
+        n_bars_g = max(1, int(np.ceil(
+            max(0.0, clip_dur - rel_offset) / bar_dur_g)))
+        bass_guardrail = bass_draft_guardrail(cleaned, n_bars_g)
+        for w_ in bass_guardrail["warnings"]:
+            print(f"[bass] WARNING: {w_}", file=sys.stderr)
         before = len(cleaned)
         cleaned = fold_bass_octaves(cleaned)
         n_folded = sum(1 for e in cleaned if "folded_from" in e)
@@ -1080,6 +1131,8 @@ def main() -> int:
                               "instrument_filter": backend_instrument}
     if dual_gate is not None:
         summary["dual_guitar_gate"] = dual_gate
+    if bass_guardrail is not None:
+        summary["bass_guardrail"] = bass_guardrail
 
     if crepe_rep is not None:
         crepe_path = Path(args.crepe_out) if args.crepe_out else out_p.with_suffix(".crepe.json")

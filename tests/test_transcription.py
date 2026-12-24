@@ -93,3 +93,33 @@ class TestF0Segmentation(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestBassGuardrail(unittest.TestCase):
+    def _events(self, n, top):
+        evs = [ev(i * 0.5, 33 + (i % 12)) for i in range(n - 1)]
+        evs.append(ev(n * 0.5, top))
+        return evs
+
+    def test_cornwave_like_draft_warns_density_and_register(self):
+        # Measured corn wave bass draft: 688 notes / 102 bars, top 62.
+        g = tn.bass_draft_guardrail(self._events(688, 62), n_bars=102)
+        self.assertEqual(g["notes_per_bar"], 6.75)
+        self.assertEqual(g["pitch_max"], 62)
+        self.assertEqual(len(g["warnings"]), 2)
+        self.assertIn("density", g["warnings"][0])
+        self.assertIn("top pitch 62", g["warnings"][1])
+
+    def test_ruchang_like_draft_quiet(self):
+        # Measured ruchang bass draft: ~351 notes / 107 bars, top 57.
+        g = tn.bass_draft_guardrail(self._events(351, 57), n_bars=107)
+        self.assertEqual(g["warnings"], [])
+
+    def test_boundary_and_purity(self):
+        evs = self._events(60, 60)  # exactly 6.0/bar, top exactly 60
+        before = [dict(e) for e in evs]
+        g = tn.bass_draft_guardrail(evs, n_bars=10)
+        self.assertEqual(g["warnings"], [])
+        self.assertEqual(evs, before)  # guardrail never edits notes
+        g_empty = tn.bass_draft_guardrail([], n_bars=10)
+        self.assertEqual(len(g_empty["warnings"]), 1)
