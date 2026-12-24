@@ -69,7 +69,7 @@ flowchart LR
 
 ### 双通道转写（硬声像双吉他）
 
-mono 混音会把左右硬声像的两把吉他塌缩成一份糊涂草稿——在我们内部测试素材里，这是双吉他副歌段最大的召回损失。`transcribe_notes.py --channel both` 左右声道分别转写再合并去重；`--channel auto`（`tab_pipeline.py` 的默认）只在立体声分离度强时才触发，流水线摘要里的 `dual_guitar_gate` 会*建议*哪些小节可能值得拆成两轨吉他（独占侧占比 `>=0.45` 且 `>=12` 音/小节）。那是给人/大模型拍板的建议，不是自动拆轨。单独跑 `transcribe_notes.py` 时默认仍是 `--channel mono`，需要显式传 `both|auto`。
+mono 混音会把左右硬声像的两把吉他塌缩成一份糊涂草稿——在我们内部测试素材里，这是双吉他副歌段最大的召回损失。`transcribe_notes.py --channel both` 左右声道分别转写再合并去重；`--channel auto`（`tab_pipeline.py` 的默认）在**任一 4 小节窗**立体声强分离（L/R 相关 `<0.6` 或 side/mid `>-6dB`）时触发——全曲相关会被短双吉他段稀释。摘要里的 `dual_guitar_gate` 按 0.5 拍 slot（slot8）音符集合逐窗分级：独占占比 `>=0.45` 且 `>=12` 音/小节**再加**立体声确认才是*强*拆轨建议（`split_suggested_bars`）；独占/密度过线但立体声不强只是*弱提示*（`weak_hint_bars`，人工复核、不要自动拆）。校准警告：阈值只来自两首歌（1 个双吉他副歌的 4 个阳性窗 + 1 首近 mono 歌），是最大间隔规则而非统计校准——强/弱两级就是为第三首歌留的缓冲。单独跑 `transcribe_notes.py` 时默认仍是 `--channel mono`，需要显式传 `both|auto`。
 
 ### 导出：MIDI / MusicXML / alphaTex（零新依赖）
 

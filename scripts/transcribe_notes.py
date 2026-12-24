@@ -35,7 +35,9 @@ import soundfile as sf
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
 
-from audio_prep import load_mono, load_stereo, parse_timestamp, stereo_pan_report
+from audio_prep import (auto_channel_from_stereo, load_mono, load_stereo,
+                        parse_timestamp, stereo_pan_report,
+                        stereo_strong, stereo_window_report)
 import external_backend as eb
 from fretboard_solver import resolve_tuning, solve_fingering
 from gp_tool import QUARTER_TICKS, decompose_ticks_to_durations, duration_ticks
@@ -452,17 +454,52 @@ def merge_channel_events(left: list[dict[str, Any]],
     return merged
 
 
+# Dual-guitar gate thresholds. Feature definition matters more than the
+# numbers: raw +-60ms onset matching put positive/negative windows only
+# 0.008 apart in exclusive_frac on the two calibration songs (a coin
+# flip on the next song); rounding onsets to 0.5-beat (slot8) slots and
+# comparing (slot, pitch) sets widened the gap to 0.144 with the SAME
+# 0.45 / 12 thresholds. 0.25-beat slots and quantized-draft sets both
+# false-fire (onset jitter crosses slot boundaries).
+# SAMPLE-SIZE WARNING: positives are 4 windows from ONE dual-guitar
+# chorus; negatives ~1.5 songs. This is a max-margin rule on n=2 songs,
+# not a statistical calibration -- hence the two-level output: strong
+# (exclusive + stereo-confirmed, safe to auto-split/union) vs weak
+# (exclusive only, hint for a human/agent, never auto-split). A centred
+# dual-guitar mix lands in weak by design: L/R cannot separate its
+# parts anyway. A hard-panned double-track of the SAME part has low
+# correlation but low exclusivity, so the exclusive gate blocks it.
+DUAL_EXCL_MIN = 0.45
+DUAL_DENSITY_MIN = 12.0
+
+
+def classify_dual_window(exclusive_frac: float, notes_per_bar: float,
+                         lr_correlation: float | None = None,
+                         side_to_mid_db: float | None = None) -> str:
+    """'strong' | 'weak' | 'none' for one 4-bar window (see warning)."""
+    if exclusive_frac < DUAL_EXCL_MIN or notes_per_bar < DUAL_DENSITY_MIN:
+        return "none"
+    return ("strong" if stereo_strong(lr_correlation, side_to_mid_db)
+            else "weak")
+
+
 def dual_guitar_gate(left: list[dict[str, Any]], right: list[dict[str, Any]],
                      bpm: float, offset_sec: float,
-                     beats_per_bar: int = 4) -> dict[str, Any]:
+                     beats_per_bar: int = 4,
+                     stereo_windows: list[dict[str, Any]] | None = None,
+                     ) -> dict[str, Any]:
     """Suggest (not force) a two-guitar split from per-channel note maps.
 
-    Per 4-bar window: fire when exclusive_frac >= 0.45 (channels mostly
-    play different notes) AND union density >= 12 notes/bar. On ruchang
-    this fired only on Chorus2 (81-96), zero false splits; treat as a
-    hint to split into two tracks, calibrated on one song so far.
+    Per 4-bar window, onsets are rounded to 0.5-beat slots and the
+    (slot, pitch) sets compared: exclusive_frac = 1 - shared/union,
+    density = union notes/bar. exclusive>=0.45 and density>=12 plus
+    per-window stereo confirmation (corr<0.6 or side/mid>-6dB) is a
+    STRONG window (auto-split/union justified); exclusive/density
+    passing without strong stereo is a WEAK hint only. Without stereo
+    data every passing window is weak. See sample-size warning above.
     """
     beat_dur = 60.0 / bpm
+    stereo_by_bars = {w.get("bars"): w for w in (stereo_windows or [])}
 
     def window_of(e: dict[str, Any]) -> int | None:
         rel_beats = (e["start"] - offset_sec) / beat_dur
@@ -470,45 +507,58 @@ def dual_guitar_gate(left: list[dict[str, Any]], right: list[dict[str, Any]],
             return None
         return int(rel_beats // beats_per_bar) // 4
 
-    # Shared = same-pitch onsets matched across channels within 60ms
-    # (raw onsets jitter across 16th-slot boundaries, so exact slot
-    # identity would inflate exclusivity and false-fire the gate).
+    def slot_set(evs: list[dict[str, Any]], w: int) -> set[tuple[int, int]]:
+        # 0.5-beat slot index (slot8); window assigned by raw onset, as
+        # in the calibration experiment.
+        return {(int(round(((e["start"] - offset_sec) / beat_dur) / 0.5)),
+                 int(e["pitch"]))
+                for e in evs if window_of(e) == w}
+
     windows = []
     all_windows = sorted({w for e in left + right
                           if (w := window_of(e)) is not None})
     for w in all_windows:
-        lw = sorted([e for e in left if window_of(e) == w],
-                    key=lambda e: e["start"])
-        rw = sorted([e for e in right if window_of(e) == w],
-                    key=lambda e: e["start"])
-        used: set[int] = set()
-        shared = 0
-        for e in lw:
-            for j, o in enumerate(rw):
-                if (j not in used and o["pitch"] == e["pitch"]
-                        and abs(o["start"] - e["start"]) <= 0.06):
-                    used.add(j)
-                    shared += 1
-                    break
-        union = len(lw) + len(rw) - shared
+        lset, rset = slot_set(left, w), slot_set(right, w)
+        union = len(lset | rset)
+        shared = len(lset & rset)
         excl = 1.0 - shared / max(1, union)
         dens = union / 4.0
+        bars = f"{w * 4 + 1}-{w * 4 + 4}"
+        st = stereo_by_bars.get(bars, {})
+        corr = st.get("lr_correlation")
+        side_db = st.get("side_to_mid_db")
+        level = classify_dual_window(excl, dens, corr, side_db)
         windows.append({
-            "bars": f"{w * 4 + 1}-{w * 4 + 4}",
+            "bars": bars,
             "exclusive_frac": round(excl, 3),
             "notes_per_bar": round(dens, 1),
-            "split_suggested": bool(excl >= 0.45 and dens >= 12),
+            "lr_correlation": corr,
+            "side_to_mid_db": side_db,
+            "stereo_strong": bool(stereo_strong(corr, side_db)),
+            "level": level,
+            "split_suggested": level == "strong",
+            "weak_hint": level == "weak",
         })
+    strong_bars = [w["bars"] for w in windows if w["level"] == "strong"]
+    weak_bars = [w["bars"] for w in windows if w["level"] == "weak"]
+    parts = []
+    if strong_bars:
+        parts.append("dual-guitar split suggested (strong: exclusive + "
+                     "stereo-confirmed) for bars " + ", ".join(strong_bars))
+    if weak_bars:
+        parts.append("weak dual-guitar hint (exclusive but stereo not "
+                     "strong; review, do not auto-split) for bars "
+                     + ", ".join(weak_bars))
     return {
+        "feature": "slot8_0.5beat_set",
+        "thresholds": {"exclusive_frac_min": DUAL_EXCL_MIN,
+                       "notes_per_bar_min": DUAL_DENSITY_MIN,
+                       "stereo_corr_max": 0.6, "stereo_side_db_min": -6.0},
         "windows": windows,
-        "split_suggested_bars": [w["bars"] for w in windows
-                                 if w["split_suggested"]],
-        "hint": ("dual-guitar split suggested for bars "
-                 + ", ".join(w["bars"] for w in windows if w["split_suggested"])
-                 if any(w["split_suggested"] for w in windows)
-                 else "no dual-guitar split suggested"),
+        "split_suggested_bars": strong_bars,
+        "weak_hint_bars": weak_bars,
+        "hint": "; ".join(parts) if parts else "no dual-guitar split suggested",
     }
-
 
 def run_external_transcriber(wav_path: Path, engine: str,
                              weights_path: str | None = None,
@@ -862,19 +912,32 @@ def main() -> int:
     end_sec = parse_timestamp(args.end)
 
     sr = 22050
+    # Clip-relative downbeat offset (needed before channel choice so
+    # per-window stereo stats align to bars even for sliced audio).
+    if start_sec is not None:
+        bar_dur0 = (60.0 / float(bpm)) * args.beats_per_bar
+        k0 = int(np.ceil((start_sec - offset_global - 0.05) / bar_dur0))
+        rel_offset = max(0.0, (offset_global + k0 * bar_dur0) - start_sec)
+    else:
+        rel_offset = offset_global
     channel_mode = args.channel
     stereo = None
+    stereo_windows: list[dict[str, Any]] = []
     if channel_mode == "mono":
         y, _ = load_mono(src, sr=sr, start=start_sec, end=end_sec)
         channel_signals = {"mono": y}
     else:
         stereo, _ = load_stereo(src, sr=sr, start=start_sec, end=end_sec)
+        pan = stereo_pan_report(stereo, sr)
+        if pan.get("channels") == 2:
+            stereo_windows = stereo_window_report(
+                stereo, sr, bpm=float(bpm), offset_sec=rel_offset,
+                beats_per_bar=args.beats_per_bar)
+            pan = {**pan, "windows4": stereo_windows}
         if channel_mode == "auto":
-            pan = stereo_pan_report(stereo, sr)
-            strong = (pan.get("channels") == 2
-                      and (pan.get("lr_correlation", 1.0) < 0.6
-                           or pan.get("side_to_mid_db", -99) > -6.0))
-            channel_mode = "both" if strong else "mono"
+            # Per-window criterion: any stereo-strong 4-bar window runs
+            # L/R passes; whole-song correlation dilutes short sections.
+            channel_mode = auto_channel_from_stereo(pan)
         if channel_mode == "both":
             channel_signals = {"left": stereo[0].astype(np.float32),
                                "right": stereo[1].astype(np.float32)}
@@ -900,13 +963,6 @@ def main() -> int:
         y = _blend(y)
 
     clip_dur = len(y) / sr
-    # If sliced from start_sec, adjust offset relative to clip start (nearest downbeat >= start_sec)
-    if start_sec is not None:
-        bar_dur = (60.0 / bpm) * args.beats_per_bar
-        k = int(np.ceil((start_sec - offset_global - 0.05) / bar_dur))
-        rel_offset = max(0.0, (offset_global + k * bar_dur) - start_sec)
-    else:
-        rel_offset = offset_global
 
     # Frequency bounds derived from tuning
     open_pitches = resolve_tuning(args.tuning, capo=args.capo)
@@ -947,7 +1003,8 @@ def main() -> int:
         cleaned = merge_channel_events(per_channel["left"], per_channel["right"])
         dual_gate = dual_guitar_gate(per_channel["left"], per_channel["right"],
                                      bpm=float(bpm), offset_sec=rel_offset,
-                                     beats_per_bar=args.beats_per_bar)
+                                     beats_per_bar=args.beats_per_bar,
+                                     stereo_windows=stereo_windows)
     else:
         cleaned = next(iter(per_channel.values()))
 

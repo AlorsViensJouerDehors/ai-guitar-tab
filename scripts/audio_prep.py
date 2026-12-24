@@ -185,6 +185,81 @@ def stereo_pan_report(stereo: np.ndarray, sr: int) -> dict[str, Any]:
     }
 
 
+# Dual-guitar stereo criteria, calibrated on two songs only (one true
+# dual-guitar chorus, 4 positive 4-bar windows; one near-mono song).
+# Positive windows: corr 0.198-0.415 / side-mid -4.7..-1.7dB; all other
+# windows corr >=0.693 / side-mid <=-9.87dB. Thresholds 0.6 / -6dB sit
+# inside that gap, but this is a max-margin rule on n=2 songs, NOT a
+# statistical calibration -- a third dual-guitar song may land outside.
+STEREO_CORR_STRONG = 0.6
+STEREO_SIDE_DB_STRONG = -6.0
+
+
+def stereo_strong(lr_correlation: float | None,
+                  side_to_mid_db: float | None) -> bool:
+    """Strong L/R separation in one window (or globally)."""
+    return bool((lr_correlation is not None
+                 and lr_correlation < STEREO_CORR_STRONG)
+                or (side_to_mid_db is not None
+                    and side_to_mid_db > STEREO_SIDE_DB_STRONG))
+
+
+def stereo_window_report(stereo: np.ndarray, sr: int, bpm: float,
+                         offset_sec: float,
+                         beats_per_bar: int = 4) -> list[dict[str, Any]]:
+    """Per-4-bar-window L/R correlation + side/mid dB, aligned to the beat
+    grid (window w = bars 4w+1..4w+4). Song-level auto channel choice
+    uses these windows: a short dual-guitar section must not be diluted
+    by whole-song correlation (ruchang: 23/27 windows corr>=0.69 yet
+    whole-song corr 0.524, carried by one loud chorus)."""
+    if stereo.ndim != 2 or stereo.shape[0] < 2 or bpm <= 0:
+        return []
+    beat_dur = 60.0 / bpm
+    win_dur = beat_dur * beats_per_bar * 4
+    total_sec = stereo.shape[1] / sr
+    out: list[dict[str, Any]] = []
+    w = 0
+    while True:
+        lo = offset_sec + w * win_dur
+        if lo >= total_sec:
+            break
+        i0 = max(0, int(lo * sr))
+        i1 = min(stereo.shape[1], int((lo + win_dur) * sr))
+        if i1 - i0 >= sr // 2:  # at least ~0.5s of audio in window
+            left, right = stereo[0][i0:i1], stereo[1][i0:i1]
+            mid = 0.5 * (left + right)
+            side = 0.5 * (left - right)
+            rms_mid = float(np.sqrt(np.mean(mid ** 2)) + 1e-10)
+            rms_side = float(np.sqrt(np.mean(side ** 2)) + 1e-10)
+            corr = (float(np.corrcoef(left, right)[0, 1])
+                    if np.std(left) > 1e-9 and np.std(right) > 1e-9 else 1.0)
+            side_db = round(20 * np.log10(rms_side / rms_mid), 2)
+            out.append({
+                "bars": f"{w * 4 + 1}-{w * 4 + 4}",
+                "lr_correlation": round(corr, 3),
+                "side_to_mid_db": side_db,
+                "stereo_strong": stereo_strong(corr, side_db),
+            })
+        w += 1
+    return out
+
+
+def auto_channel_from_stereo(stereo_info: dict[str, Any]) -> str:
+    """Song-level --channel auto decision: 'both' iff ANY 4-bar window is
+    stereo-strong; falls back to whole-song stats for old prep reports
+    without windows. See sample-size warning above."""
+    if stereo_info.get("channels") != 2:
+        return "mono"
+    windows = stereo_info.get("windows4") or []
+    if windows:
+        return ("both" if any(w.get("stereo_strong") or stereo_strong(
+            w.get("lr_correlation"), w.get("side_to_mid_db"))
+            for w in windows) else "mono")
+    return ("both" if stereo_strong(stereo_info.get("lr_correlation"),
+                                    stereo_info.get("side_to_mid_db"))
+            else "mono")
+
+
 def stem_cache_dir(audio_path: Path, model: str, backend: str = "demucs",
                    shifts: int = 1, overlap: float = 0.25,
                    segment: float | None = None) -> Path:
@@ -762,7 +837,7 @@ def energy_mean_db(db_values: list[float]) -> float:
 
 # Bump when analyze output semantics change (phrase features, grid
 # fitting, ...) so stale prep reports are never silently reused.
-PREP_CACHE_VERSION = 2
+PREP_CACHE_VERSION = 3  # +stereo windows4
 
 
 def _file_fingerprint(path: Path) -> list:
@@ -1082,6 +1157,14 @@ def analyze_song(
     try:
         guitar_stereo, _ = load_stereo(guitar_path, sr=sr)
         stereo_info = stereo_pan_report(guitar_stereo, sr)
+        if stereo_info.get("channels") == 2:
+            stereo_info["windows4"] = stereo_window_report(
+                guitar_stereo, sr, bpm=float(grid["bpm"]),
+                offset_sec=float(grid["first_downbeat_sec"]),
+                beats_per_bar=beats_per_bar)
+            stereo_info["strong_windows"] = [
+                w["bars"] for w in stereo_info["windows4"]
+                if w["stereo_strong"]]
     except Exception:
         stereo_info = {"channels": 1}
 

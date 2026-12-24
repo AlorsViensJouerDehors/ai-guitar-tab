@@ -21,7 +21,7 @@ from pathlib import Path
 SCRIPT_DIR = Path(__file__).resolve().parent
 
 sys.path.insert(0, str(SCRIPT_DIR))
-from audio_prep import TAB_CACHE_ROOT, safe_slug
+from audio_prep import TAB_CACHE_ROOT, auto_channel_from_stereo, safe_slug
 import external_backend as eb
 
 
@@ -158,12 +158,14 @@ def main() -> int:
     channel = args.channel
     if channel == "auto":
         pan = prep.get("stereo_guitar", {})
-        strong = (pan.get("channels") == 2
-                  and (pan.get("lr_correlation", 1.0) < 0.6
-                       or pan.get("side_to_mid_db", -99) > -6.0))
-        channel = "both" if strong else "mono"
+        # Per-4-bar-window criterion (any stereo-strong window -> L/R
+        # passes); whole-song corr dilutes short dual-guitar sections.
+        # Old prep reports without windows4 fall back to global stats.
+        channel = auto_channel_from_stereo(pan)
         print(f"[pipeline] stereo_guitar corr={pan.get('lr_correlation')} "
-              f"side/mid={pan.get('side_to_mid_db')}dB -> --channel {channel}")
+              f"side/mid={pan.get('side_to_mid_db')}dB "
+              f"strong_windows={pan.get('strong_windows')} "
+              f"-> --channel {channel}")
     tr_cmd += ["--engine", args.engine, "--channel", channel]
     if args.weights:
         tr_cmd += ["--weights", args.weights]
