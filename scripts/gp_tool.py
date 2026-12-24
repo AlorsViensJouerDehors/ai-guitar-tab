@@ -993,6 +993,7 @@ def song_to_events(
     bar_end: int | None = None,
     tempo_override: float | None = None,
     expand_repeats: bool = False,
+    tempo_scale: float | None = None,
 ) -> tuple[list[tuple[float, str, int, int, int]], float, list[tuple[int, float, float]]]:
     """
     Convert GP5 song into timed MIDI events: (time_sec, kind, channel, data1, data2).
@@ -1034,7 +1035,7 @@ def song_to_events(
         if not tr.isPercussionTrack:
             events.append((0.0, "program", ch, tr.channel.instrument, 0))
 
-    cur_tempo = float(tempo_override or song.tempo or 120.0)
+    cur_tempo = float(tempo_override or song.tempo or 120.0) * float(tempo_scale or 1.0)
     cur_t = 0.0
     bar_windows: list[tuple[int, float, float]] = []
 
@@ -1049,7 +1050,7 @@ def song_to_events(
             if m0.voices and m0.voices[0].beats:
                 b0 = m0.voices[0].beats[0]
                 if b0.effect and b0.effect.mixTableChange and b0.effect.mixTableChange.tempo:
-                    cur_tempo = float(b0.effect.mixTableChange.tempo.value)
+                    cur_tempo = float(b0.effect.mixTableChange.tempo.value) * float(tempo_scale or 1.0)
 
         sec_per_tick = (60.0 / cur_tempo) / QUARTER_TICKS
         bar_ticks = (QUARTER_TICKS * 4 * hdr.timeSignature.numerator) // hdr.timeSignature.denominator.value
@@ -2095,6 +2096,112 @@ def build_preview_html(spec: dict[str, Any]) -> str:
             .replace("__DATA__", payload))
 
 
+
+# ============================================================================
+# Practice renders: re-render a bar range from the score at slow tempos
+# (pitch is exact by construction) with metronome click + count-in, as a
+# single speed-ramp loop file or one file per tempo.
+# ============================================================================
+
+def parse_tempo_list(spec_str: str, base_bpm: float) -> list[float]:
+    """'0.5,0.7,1.0' / '50%,70%' / '69,97,138' (BPM) -> tempo factors."""
+    factors: list[float] = []
+    for tok in str(spec_str).split(","):
+        tok = tok.strip().lower().removeprefix("x")
+        if not tok:
+            continue
+        if tok.endswith("%"):
+            factors.append(float(tok[:-1]) / 100.0)
+        else:
+            val = float(tok)
+            factors.append(val if val <= 3.0 else val / float(base_bpm))
+    if not factors or any(f <= 0 for f in factors):
+        raise ValueError(f"Invalid --tempo list '{spec_str}' (use factors, percents or BPM)")
+    return factors
+
+
+def _click_burst(sr: int, freq: float, amp: float, dur: float = 0.045):
+    t = np.arange(int(dur * sr), dtype=np.float32) / float(sr)
+    return (amp * np.sin(2.0 * np.pi * freq * t) * np.exp(-t * 90.0)).astype(np.float32)
+
+
+def render_practice(
+    song: gp.Song,
+    bar_start: int,
+    bar_end: int,
+    factors: list[float],
+    repeat: int = 1,
+    click: bool = True,
+    count_in_bars: int = 1,
+    track_indices: list[int] | None = None,
+    sr: int = 44100,
+    soundfont: str | None = None,
+    gap_sec: float = 0.4,
+    click_gain: float = 1.0,
+):
+    """Render passes = factors x repeat back-to-back. Returns (audio, info).
+
+    Count-in (click only, accented) precedes the first pass; later passes
+    start after gap_sec so a ramp loop can be played along continuously.
+    Click positions derive from the same bar windows as the notes, so the
+    metronome cannot drift from the score.
+    """
+    _require_dsp()
+    passes: list[dict[str, Any]] = []
+    segments: list[tuple[float, Any]] = []  # (start_sec, audio)
+    click_positions: list[tuple[float, bool, float]] = []  # (t, accent, gain)
+    cursor = 0.0
+    base_bpm = float(song.tempo or 120.0)
+    for pi, factor in enumerate([f for f in factors for _ in range(max(1, repeat))]):
+        events, total_sec, windows = song_to_events(
+            song, track_indices=track_indices, bar_start=bar_start,
+            bar_end=bar_end, tempo_scale=factor)
+        audio = synthesize_events_fluidsynth(events, total_sec, sr=sr,
+                                             soundfont_override=soundfont)
+        bar_span = windows[-1][2] if windows else total_sec
+        if pi == 0 and count_in_bars > 0 and windows:
+            first_bar_dur = windows[0][2] - windows[0][1]
+            beats = song.measureHeaders[bar_start - 1].timeSignature.numerator
+            count_dur = first_bar_dur * count_in_bars
+            if click:
+                for b in range(beats * count_in_bars):
+                    click_positions.append(
+                        (cursor + b * first_bar_dur / beats, b % beats == 0, 0.42))
+            cursor += count_dur
+        start = cursor
+        segments.append((start, audio))
+        if click:
+            for bar_num, w_start, w_end in windows:
+                beats = song.measureHeaders[bar_num - 1].timeSignature.numerator
+                for b in range(beats):
+                    click_positions.append(
+                        (start + w_start + b * (w_end - w_start) / beats, b == 0, 0.20))
+        passes.append({
+            "factor": factor, "bpm": round(base_bpm * factor, 2),
+            "start_sec": round(start, 3), "bar_span_sec": round(bar_span, 3),
+        })
+        cursor = start + bar_span + gap_sec
+    total_dur = cursor - gap_sec + 0.5
+    out = np.zeros(max(1, int(math.ceil(total_dur * sr))), dtype=np.float32)
+    for start, audio in segments:
+        i0 = int(round(start * sr))
+        i1 = min(len(out), i0 + len(audio))
+        if i1 > i0:
+            out[i0:i1] += audio[:i1 - i0] * 0.9
+    for t, accent, gain in click_positions:
+        burst = _click_burst(sr, 1568.0 if accent else 1046.0, gain * click_gain)
+        i0 = int(round(t * sr))
+        i1 = min(len(out), i0 + len(burst))
+        if i1 > i0:
+            out[i0:i1] += burst[:i1 - i0]
+    peak = float(np.max(np.abs(out)) + 1e-9)
+    if peak > 0.92:
+        out = out * (0.92 / peak)
+    info = {"passes": passes, "duration_sec": round(len(out) / sr, 2),
+            "clicks": len(click_positions), "count_in_bars": count_in_bars}
+    return out.astype(np.float32), info
+
+
 # ============================================================================
 # CLI Subcommands
 # ============================================================================
@@ -2749,6 +2856,50 @@ def cmd_preview(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_practice(args: argparse.Namespace) -> int:
+    _require_dsp()
+    song = load_song_any(Path(args.file))
+    b_start, b_end = parse_bar_range(args.bars, len(song.measureHeaders))
+    if args.track == "all":
+        t_idxs = list(range(len(song.tracks)))
+    else:
+        t_idxs = [int(x.strip()) for x in args.track.split(",")]
+    factors = parse_tempo_list(args.tempo, float(song.tempo or 120.0))
+    split = args.split or "{tempo}" in args.out
+    outputs = []
+    if split:
+        for factor in factors:
+            audio, info = render_practice(
+                song, b_start, b_end, [factor], repeat=args.repeat,
+                click=not args.no_click, count_in_bars=args.count_in,
+                track_indices=t_idxs, sr=args.sr, soundfont=args.soundfont,
+                gap_sec=args.gap)
+            label = f"{int(round(factor * 100))}pct"
+            if "{tempo}" in args.out:
+                out_p = Path(args.out.replace("{tempo}", label))
+            else:
+                p = Path(args.out)
+                out_p = p.with_name(f"{p.stem}_{label}{p.suffix or '.wav'}")
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            sf.write(str(out_p), audio, args.sr, subtype="PCM_16")
+            outputs.append({"path": str(out_p), **info})
+    else:
+        audio, info = render_practice(
+            song, b_start, b_end, factors, repeat=args.repeat,
+            click=not args.no_click, count_in_bars=args.count_in,
+            track_indices=t_idxs, sr=args.sr, soundfont=args.soundfont,
+            gap_sec=args.gap)
+        out_p = Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        sf.write(str(out_p), audio, args.sr, subtype="PCM_16")
+        outputs.append({"path": str(out_p), **info})
+    print(json.dumps({
+        "practice": outputs, "bars": f"{b_start}-{b_end}",
+        "base_bpm": float(song.tempo or 120.0), "tracks": t_idxs,
+    }, ensure_ascii=False))
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Guitar Pro 5 (.gp5) inspect/ascii/build/validate/render/verify/export/preview/practice toolkit")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -2817,6 +2968,24 @@ def main() -> int:
     p_pre.add_argument("file", help=".gp5 or tab.json (tab.json keeps per-measure confidence)")
     p_pre.add_argument("-o", "--out", required=True, help="Output .html path")
     p_pre.set_defaults(func=cmd_preview)
+
+    p_pra = sub.add_parser("practice", help="Slow-practice WAV: bar range x tempo list/ramp + click + count-in")
+    p_pra.add_argument("file", help=".gp5 or tab.json")
+    p_pra.add_argument("--bars", required=True, help="Bar range e.g. '81-88'")
+    p_pra.add_argument("--tempo", default="0.5,0.7,1.0",
+                       help="Comma list of factors (0.5), percents (50%%) or BPM (69); "
+                            "multiple tempos render as one ramp-loop file unless --split")
+    p_pra.add_argument("--repeat", type=int, default=1, help="Passes per tempo (ramp loop)")
+    p_pra.add_argument("--no-click", action="store_true", help="Disable metronome click")
+    p_pra.add_argument("--count-in", type=int, default=1, help="Count-in bars before first pass")
+    p_pra.add_argument("--split", action="store_true",
+                       help="One file per tempo (or put {tempo} in -o path)")
+    p_pra.add_argument("--track", default="all", help="'all' or comma-separated track indices")
+    p_pra.add_argument("--gap", type=float, default=0.4, help="Gap seconds between passes")
+    p_pra.add_argument("--sr", type=int, default=44100)
+    p_pra.add_argument("--soundfont", help="Optional path to custom .sf2 SoundFont file")
+    p_pra.add_argument("-o", "--out", required=True)
+    p_pra.set_defaults(func=cmd_practice)
 
     args = parser.parse_args()
     return args.func(args)
