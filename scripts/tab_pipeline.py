@@ -68,13 +68,15 @@ def main() -> int:
     parser.add_argument("--model-size", help="External backend model size label (recorded only)")
     parser.add_argument("--backend-instrument", help="Instrument filter for multi-instrument backends")
     parser.add_argument("--beat-backend", default="librosa", choices=["librosa", "beat-this", "auto"],
-                        help="Beat tracker passed to audio_prep analyze (beat-this = optional "
-                             "MIT package, user-installed, weights not bundled)")
+                        help="Beat tracker passed to audio_prep analyze: librosa (default), "
+                             "beat-this (optional MIT package, user-installed, weights "
+                             "not bundled), or auto (librosa primary + Beat This! "
+                             "cross-check alarm)")
     parser.add_argument("--beat-checkpoint", default="small0",
                         help="Beat This! checkpoint name or local .ckpt path")
     parser.add_argument("--beat-device", default="cpu", help="Beat This! device (cpu/cuda)")
     parser.add_argument("--beat-strict", action="store_true",
-                        help="Explicit beat-this failure exits non-zero instead of librosa fallback")
+                        help="Explicit beat-this failure exits non-zero instead of librosa fallback (auto cross-check failure is recorded, never fatal)")
     parser.add_argument("--channel", default="auto",
                         choices=["mono", "left", "right", "mid", "side", "both", "auto"],
                         help="auto (default): transcribe L+R separately and merge when the guitar stem "

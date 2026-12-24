@@ -68,7 +68,9 @@ BACKENDS: dict[str, BackendInfo] = {
         guidance=(
             "Beat This! code and published weights are MIT (CPJKU, ISMIR 2024). "
             "Install the official PyPI package yourself: pip install beat-this "
-            "rotary-embedding-torch (plus torch>=2, einops, soxr, tqdm). "
+            "rotary-embedding-torch (plus torch>=2, torchaudio -- beat-this "
+            "imports it, so installing brings torchaudio back, version-bound "
+            "to torch -- einops, soxr). "
             "Checkpoints auto-download from CPJKU's cloud space on first use, "
             "or pass a local .ckpt path for offline use. Note the authors' "
             "caveat: some training files are copyrighted / limited-CC, and it "

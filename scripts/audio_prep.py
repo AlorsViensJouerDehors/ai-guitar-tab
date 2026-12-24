@@ -680,20 +680,60 @@ def estimate_beat_grid(
 # Optional Beat This! backend (CPJKU, ISMIR 2024; code + weights MIT).
 # Lazily imported only when --beat-backend beat-this|auto is requested; the
 # package and its checkpoint are NOT bundled -- the user installs them:
-#   pip install beat-this rotary-embedding-torch   (einops/soxr/tqdm/torch
-#   are already pipeline deps; checkpoint 'small0' ~8MB or 'final0' ~78MB
-#   auto-downloads on first use, or pass a local .ckpt path)
-# Any import/download/runtime failure falls back to the librosa grid above
-# with the reason recorded in grid["beat_backend_fallback"] -- never silent.
+#   pip install beat-this rotary-embedding-torch
+# NOTE: beat-this pulls in torchaudio (version-bound to torch) even though
+# this project removed torchaudio elsewhere; installing it brings it back.
+# Checkpoint 'small0' ~8MB or 'final0' ~78MB auto-downloads on first use,
+# or pass a local .ckpt path.
+#
+# Measured on two full songs (small0): beat positions are good (median
+# phase error 7-22ms) but downbeat PHASE was systematically +2 beats on
+# both, and one song came out half-time (69.74 BPM for a 138 BPM song).
+# So Beat This! is a cross-check / explicit opt-in, never the default:
+# --beat-backend auto keeps the librosa grid and only alarms when the two
+# disagree (BPM >1% or downbeat phase >=1 beat). Conversion guardrails
+# below (octave correction, circular-mean anchor, inlier jitter) keep an
+# explicit opt-in grid usable instead of silently destructive.
 # ----------------------------------------------------------------------------
+
+def _downbeat_bar_dur(down_arr: np.ndarray, med_spacing: float) -> float:
+    """Bar duration from downbeats: robust regression slope over bar
+    indices (removes the tracker's 20ms quantization), falling back to
+    the median spacing when the fit is implausible."""
+    idx = np.rint((down_arr - down_arr[0]) / med_spacing)
+    keep = np.ones(len(down_arr), dtype=bool)
+    slope = med_spacing
+    for _ in range(3):
+        if keep.sum() < 3:
+            break
+        slope, intercept = np.polyfit(idx[keep], down_arr[keep], 1)
+        keep = np.abs(down_arr - (slope * idx + intercept)) < 0.09
+    if keep.mean() >= 0.5 and abs(slope - med_spacing) / med_spacing <= 0.03:
+        return float(slope)
+    return float(med_spacing)
+
 
 def grid_from_beats_downbeats(
     beats: Any,
     downbeats: Any,
     beats_per_bar: int = 4,
+    first_sound_sec: float | None = None,
 ) -> dict[str, Any]:
     """Convert tracked beat/downbeat timestamps to the estimate_beat_grid
-    schema. Pure function (no model import) so it is unit-testable."""
+    schema. Pure function (no model import) so it is unit-testable.
+
+    Guardrails from the small0 A/B measurement:
+    - Octave correction: median downbeat spacing ~= half (or double)
+      beats_per_bar * beat_dur means the tracker ran half-time (or
+      double-time); beat_dur is re-derived from the downbeat spacing
+      instead of emitting a half-tempo grid with only a warning.
+    - Anchor: circular-mean phase of the downbeat sequence (not
+      downbeats[0], which may sit in a sparse intro), shifted by whole
+      bars to sit near first_sound_sec, mirroring the librosa path.
+    - Jitter: inlier local-IBI deviation (|IBI - k*beat_dur| < 70ms),
+      not std over all beats vs a fixed grid -- intro/outro irregular
+      beats and slow phase drift otherwise report ~126ms "rubato" for
+      a grid whose beats are 85% within +-70ms."""
     beats_arr = np.asarray(sorted(float(b) for b in beats), dtype=np.float64)
     down_arr = np.asarray(sorted(float(d) for d in downbeats), dtype=np.float64)
     if len(beats_arr) < 4:
@@ -713,22 +753,77 @@ def grid_from_beats_downbeats(
             slope, intercept = np.polyfit(idx, beats_arr, 1)
             break
     beat_dur = float(slope) if 0.85 * med_ibi <= slope <= 1.15 * med_ibi else med_ibi
-    bpm = round(60.0 / beat_dur, 2)
-    if len(down_arr):
-        anchor = float(down_arr[0])
-    else:
-        anchor = float(beats_arr[0])
-    grid_diffs = np.mod(beats_arr - anchor + 0.5 * beat_dur, beat_dur) - 0.5 * beat_dur
-    jitter_ms = round(float(np.std(grid_diffs) * 1000.0), 1)
+
+    octave_correction = None
     spacing_warning = None
     if len(down_arr) >= 3:
         med_spacing = float(np.median(np.diff(down_arr)))
         expected = beats_per_bar * beat_dur
+        ratio = med_spacing / expected if expected > 0 else 1.0
+        kind = None
+        if 0.42 <= ratio <= 0.60:
+            kind = "half_time"      # beats tracked every 2 beats
+        elif 1.65 <= ratio <= 2.40:
+            kind = "double_time"    # beats tracked every half beat
+        if kind:
+            raw_bpm = round(60.0 / beat_dur, 2)
+            beat_dur = _downbeat_bar_dur(down_arr, med_spacing) / beats_per_bar
+            octave_correction = {
+                "kind": kind,
+                "raw_bpm": raw_bpm,
+                "corrected_bpm": round(60.0 / beat_dur, 2),
+                "downbeat_spacing_sec": round(med_spacing, 4),
+                "warning": (
+                    f"Beat tracker ran {kind.replace('_', '-')}: downbeat "
+                    f"spacing {med_spacing:.3f}s is ~{'half' if kind == 'half_time' else 'double'} "
+                    f"of {beats_per_bar} tracked beats; BPM corrected "
+                    f"{raw_bpm} -> {round(60.0 / beat_dur, 2)} from downbeat "
+                    "spacing. Confirm tempo octave by ear."),
+            }
+            expected = beats_per_bar * beat_dur
         if expected > 0 and abs(med_spacing - expected) / expected > 0.15:
             spacing_warning = (
                 f"downbeat spacing {med_spacing:.3f}s != {beats_per_bar} beats "
                 f"({expected:.3f}s): time-signature inference or pickup bar "
                 "may be off; first_downbeat may be a pickup, not bar 1")
+    bpm = round(60.0 / beat_dur, 2)
+    bar_dur = beat_dur * beats_per_bar
+
+    if len(down_arr) >= 2:
+        angles = 2.0 * np.pi * (down_arr % bar_dur) / bar_dur
+        mean_sin, mean_cos = float(np.mean(np.sin(angles))), float(np.mean(np.cos(angles)))
+        if np.hypot(mean_sin, mean_cos) >= 0.3:
+            mean_angle = float(np.arctan2(mean_sin, mean_cos)) % (2.0 * np.pi)
+            anchor = (mean_angle / (2.0 * np.pi)) * bar_dur
+        else:  # downbeat phases incoherent: trust the first one only
+            anchor = float(down_arr[0] % bar_dur)
+        if first_sound_sec is not None:
+            while anchor - bar_dur >= max(0.0, first_sound_sec - 0.35 * beat_dur):
+                anchor -= bar_dur
+            while anchor + bar_dur <= first_sound_sec + 0.35 * beat_dur:
+                anchor += bar_dur
+        else:
+            while anchor + bar_dur <= float(down_arr[0]):
+                anchor += bar_dur
+    elif len(down_arr) == 1:
+        anchor = float(down_arr[0])
+    else:
+        anchor = float(beats_arr[0])
+
+    # Inlier local-IBI jitter: deviation of each inter-beat interval
+    # from the nearest whole number of beats (half-time grids have
+    # k=2 intervals), |resid| < 70ms subset, per-beat scale (/sqrt2).
+    k = np.rint(ibis / beat_dur)
+    ibi_resid = ibis - k * beat_dur
+    inliers = (k >= 1) & (np.abs(ibi_resid) < 0.070)
+    if inliers.sum() >= 4:
+        jitter_ms = round(float(np.std(ibi_resid[inliers]) / np.sqrt(2.0) * 1000.0), 1)
+        jitter_inlier_fraction = round(float(inliers.mean()), 3)
+    else:
+        grid_diffs = np.mod(beats_arr - anchor + 0.5 * beat_dur, beat_dur) - 0.5 * beat_dur
+        jitter_ms = round(float(np.std(grid_diffs) * 1000.0), 1)
+        jitter_inlier_fraction = round(float(inliers.mean()), 3) if len(ibis) else 0.0
+
     candidates = []
     for cand in (bpm, round(bpm / 2.0, 2), round(bpm * 2.0, 2)):
         if all(abs(cand - prev) > 3.5 for prev in candidates):
@@ -741,16 +836,66 @@ def grid_from_beats_downbeats(
         "candidate_bpms": candidates,
         "beats_per_bar": beats_per_bar,
         "first_downbeat_sec": round(anchor, 4),
+        **({"first_sound_sec": round(float(first_sound_sec), 4)}
+           if first_sound_sec is not None else {}),
         "beat_dur_sec": round(beat_dur, 4),
-        "bar_dur_sec": round(beat_dur * beats_per_bar, 4),
+        "bar_dur_sec": round(bar_dur, 4),
         "tempo_jitter_ms": jitter_ms,
+        "tempo_jitter_inlier_fraction": jitter_inlier_fraction,
         "tempo_stability": "rock-steady" if jitter_ms < 25 else (
             "moderate" if jitter_ms < 55 else "drifting/rubato"),
         "tracked_beat_count": int(len(beats_arr)),
         "beat_times": _anchored_beat_times(beats_arr, anchor, beat_dur),
         "downbeat_times": [round(float(d), 4) for d in down_arr],
+        **({"beat_octave_correction": octave_correction}
+           if octave_correction else {}),
         **({"downbeat_spacing_warning": spacing_warning}
            if spacing_warning else {}),
+    }
+
+
+def beat_grid_cross_check(primary: dict, secondary: dict,
+                          primary_name: str = "librosa",
+                          secondary_name: str = "beat-this") -> dict[str, Any]:
+    """Second-opinion comparison of two beat grids. Alarms (warning
+    string) when BPMs differ by >1% or downbeat phase by >=1 beat --
+    the exact failure measured for Beat This! small0 (+2 beat phase on
+    both test songs, half-time BPM on one). Phase is measured modulo
+    the primary bar, folded to (-beats_per_bar/2, beats_per_bar/2]."""
+    beats_per_bar = int(primary.get("beats_per_bar", 4))
+    bpm_p, bpm_s = float(primary["bpm"]), float(secondary["bpm"])
+    bpm_rel_diff_pct = abs(bpm_s - bpm_p) / bpm_p * 100.0 if bpm_p else 0.0
+    bar_dur = float(primary.get("bar_dur_sec") or
+                    beats_per_bar * float(primary["beat_dur_sec"]))
+    beat_dur = float(primary["beat_dur_sec"])
+    phase_sec = (float(secondary["first_downbeat_sec"])
+                 - float(primary["first_downbeat_sec"])) % bar_dur
+    phase_beats = phase_sec / beat_dur
+    if phase_beats > beats_per_bar / 2.0 + 1e-9:
+        phase_beats -= beats_per_bar
+    problems = []
+    if bpm_rel_diff_pct > 1.0:
+        problems.append(
+            f"BPM {primary_name} {bpm_p} vs {secondary_name} {bpm_s} "
+            f"({bpm_rel_diff_pct:.2f}% apart, >1%)")
+    if abs(phase_beats) >= 1.0:
+        problems.append(
+            f"downbeat phase {phase_beats:+.2f} beats apart "
+            f"({primary_name} first_downbeat {primary['first_downbeat_sec']}s vs "
+            f"{secondary_name} {secondary['first_downbeat_sec']}s)")
+    warning = None
+    if problems:
+        warning = ("Beat grid cross-check disagreement: " + "; ".join(problems)
+                   + ". Confirm tempo/downbeat phase manually (drums/kick "
+                   "on beat 1) before trusting bar numbering.")
+    return {
+        "primary_backend": primary_name,
+        "secondary_backend": secondary_name,
+        "secondary_bpm": bpm_s,
+        "secondary_first_downbeat_sec": secondary["first_downbeat_sec"],
+        "bpm_rel_diff_pct": round(bpm_rel_diff_pct, 3),
+        "phase_diff_beats": round(phase_beats, 3),
+        "warning": warning,
     }
 
 
@@ -759,6 +904,7 @@ def estimate_beat_grid_beat_this(
     beats_per_bar: int = 4,
     checkpoint: str = "small0",
     device: str = "cpu",
+    first_sound_sec: float | None = None,
 ) -> dict[str, Any]:
     """Beat This! grid for a full-mix file. Raises ImportError with install
     instructions when the optional package is absent. Checkpoint names are
@@ -772,14 +918,24 @@ def estimate_beat_grid_beat_this(
     except ImportError as exc:
         raise ImportError(
             "Beat This! backend requested but 'beat_this' is not installed. "
-            "Install the optional MIT-licensed package (weights are not bundled): "
+            "Install the optional MIT-licensed package (weights are not bundled; "
+            "note it pulls in torchaudio): "
             "pip install beat-this rotary-embedding-torch  "
             f"(checkpoint '{checkpoint}' downloads on first use). "
             f"Original error: {exc}"
         ) from exc
+    if first_sound_sec is None:
+        # Anchor bar 1 near the first audible sound, same -26dB rule as
+        # the librosa path, so bar numbering is comparable across backends.
+        mix, sr = load_mono(Path(audio_path), sr=22050)
+        ref_rms = librosa.feature.rms(y=mix, frame_length=1024, hop_length=256)[0]
+        ref_db = 20.0 * np.log10(ref_rms + 1e-10)
+        audible = np.where(ref_db > (float(np.percentile(ref_db, 95)) - 26.0))[0]
+        first_sound_sec = float(audible[0] * 256 / sr) if len(audible) else 0.0
     tracker = File2Beats(checkpoint_path=checkpoint, device=device, dbn=False)
     beats, downbeats = tracker(str(audio_path))
-    grid = grid_from_beats_downbeats(beats, downbeats, beats_per_bar=beats_per_bar)
+    grid = grid_from_beats_downbeats(beats, downbeats, beats_per_bar=beats_per_bar,
+                                     first_sound_sec=first_sound_sec)
     grid["beat_backend"] = "beat-this"
     grid["beat_checkpoint"] = checkpoint
     try:
@@ -800,20 +956,47 @@ def select_beat_grid(
     beat_this_grid_fn,
     strict: bool = False,
 ) -> dict[str, Any]:
-    """Backend dispatch with loud fallback. backend: librosa|beat-this|auto.
-    strict=True: an explicitly requested beat-this failure propagates
-    (non-zero exit upstream) instead of silently degrading; auto always
-    falls back. Default keeps the historical fallback behaviour."""
+    """Backend dispatch. backend: librosa|beat-this|auto.
+
+    - librosa: librosa grid only (default; Beat This! not called).
+    - auto: librosa grid is PRIMARY; Beat This! runs only as a cross-
+      check (beat_grid_cross_check). Measured small0 downbeat phase was
+      +2 beats off on both test songs, so auto must not silently switch
+      the grid source. Cross-check failure is recorded, never fatal.
+    - beat-this: explicit opt-in, Beat This! grid is primary, librosa
+      cross-checks it (warning on >1% BPM / >=1 beat phase disagreement).
+      Failure falls back to librosa loudly, or propagates when
+      strict=True."""
     if backend == "librosa":
         grid = librosa_grid_fn()
         grid.setdefault("beat_backend", "librosa")
         return grid
     if backend not in ("beat-this", "auto"):
         raise ValueError(f"Unknown beat backend '{backend}'")
+    if backend == "auto":
+        grid = librosa_grid_fn()
+        grid["beat_backend"] = "librosa"
+        try:
+            secondary = beat_this_grid_fn()
+        except Exception as exc:  # import, download or runtime failure
+            print(f"[audio_prep] WARNING: Beat This! cross-check unavailable "
+                  f"({exc}); librosa grid used without a second opinion.",
+                  file=sys.stderr)
+            grid["beat_cross_check"] = {"status": "unavailable",
+                                        "error": str(exc), "warning": None}
+            grid["beat_backend_fallback"] = (
+                f"beat-this cross-check unavailable: {exc}")
+            return grid
+        check = beat_grid_cross_check(grid, secondary)
+        grid["beat_cross_check"] = check
+        if check["warning"]:
+            print(f"[audio_prep] WARNING: {check['warning']}", file=sys.stderr)
+        return grid
+    # explicit beat-this
     try:
-        return beat_this_grid_fn()
+        grid = beat_this_grid_fn()
     except Exception as exc:  # import, download or runtime failure
-        if strict and backend == "beat-this":
+        if strict:
             raise
         print(f"[audio_prep] WARNING: Beat This! backend unavailable ({exc}); "
               "falling back to librosa beat grid.", file=sys.stderr)
@@ -821,6 +1004,20 @@ def select_beat_grid(
         grid["beat_backend"] = "librosa"
         grid["beat_backend_fallback"] = f"beat-this unavailable: {exc}"
         return grid
+    grid.setdefault("beat_backend", "beat-this")
+    try:
+        secondary = librosa_grid_fn()
+    except Exception as exc:
+        grid["beat_cross_check"] = {"status": "unavailable",
+                                    "error": str(exc), "warning": None}
+        return grid
+    check = beat_grid_cross_check(grid, secondary,
+                                  primary_name="beat-this",
+                                  secondary_name="librosa")
+    grid["beat_cross_check"] = check
+    if check["warning"]:
+        print(f"[audio_prep] WARNING: {check['warning']}", file=sys.stderr)
+    return grid
 
 
 def energy_mean_db(db_values: list[float]) -> float:
@@ -837,7 +1034,7 @@ def energy_mean_db(db_values: list[float]) -> float:
 
 # Bump when analyze output semantics change (phrase features, grid
 # fitting, ...) so stale prep reports are never silently reused.
-PREP_CACHE_VERSION = 3  # +stereo windows4
+PREP_CACHE_VERSION = 4  # beat grid: auto=cross-check, octave correction, inlier jitter
 
 
 def _file_fingerprint(path: Path) -> list:
@@ -1001,6 +1198,14 @@ def analyze_song(
         return estimate_beat_grid(rhythm_src, sr=sr, forced_bpm=forced_bpm,
                                   beats_per_bar=beats_per_bar, audio_start_ref=guitar_mono)
 
+    # Guitar first onset up front: the Beat This! anchor is placed near
+    # the same first_sound the librosa path uses, so the two grids'
+    # bar numbering (and the cross-check phase) are comparable.
+    g_rms_arr = librosa.feature.rms(y=guitar_mono, frame_length=1024, hop_length=256)[0]
+    g_db_arr = 20.0 * np.log10(g_rms_arr + 1e-10)
+    g_aud = np.where(g_db_arr > (float(np.percentile(g_db_arr, 95)) - 26.0))[0]
+    guitar_start_sec = round(float(g_aud[0] * 256 / sr), 4) if len(g_aud) else 0.0
+
     if forced_bpm is not None or beat_backend == "librosa":
         # A forced BPM is an explicit user override; the model backend would
         # only fight it, so it is skipped (and that is recorded).
@@ -1014,14 +1219,11 @@ def analyze_song(
             beat_backend, _librosa_grid,
             lambda: estimate_beat_grid_beat_this(
                 audio_path, beats_per_bar=beats_per_bar,
-                checkpoint=beat_checkpoint, device=beat_device),
+                checkpoint=beat_checkpoint, device=beat_device,
+                first_sound_sec=guitar_start_sec),
             strict=beat_strict)
 
-    # Also locate exact guitar first onset for tight bar-1 alignment reference
-    g_rms_arr = librosa.feature.rms(y=guitar_mono, frame_length=1024, hop_length=256)[0]
-    g_db_arr = 20.0 * np.log10(g_rms_arr + 1e-10)
-    g_aud = np.where(g_db_arr > (float(np.percentile(g_db_arr, 95)) - 26.0))[0]
-    grid["guitar_start_sec"] = round(float(g_aud[0] * 256 / sr), 4) if len(g_aud) else 0.0
+    grid["guitar_start_sec"] = guitar_start_sec
     grid.setdefault("first_sound_sec", grid["guitar_start_sec"])
     if (grid.get("beat_backend") == "beat-this"
             and grid["guitar_start_sec"] < grid["first_downbeat_sec"] - grid["beat_dur_sec"]):
@@ -1697,14 +1899,17 @@ def main() -> int:
     p_ana.add_argument("--segment", type=float, default=None, help="Demucs segment seconds (default: model native)")
     p_ana.add_argument("--beat-backend", default="librosa", choices=["librosa", "beat-this", "auto"],
                        help="Beat/downbeat tracker: librosa (default), optional Beat This! "
-                            "(pip install beat-this rotary-embedding-torch; MIT, weights not bundled), "
-                            "or auto (Beat This! with librosa fallback)")
+                            "(pip install beat-this rotary-embedding-torch, pulls torchaudio; "
+                            "MIT, weights not bundled), or auto (librosa grid primary, "
+                            "Beat This! cross-check only: alarms on >1%% BPM or >=1 beat "
+                            "downbeat-phase disagreement)")
     p_ana.add_argument("--beat-checkpoint", default="small0",
                        help="Beat This! checkpoint: small0 (~8MB, default), final0 (~78MB) or local .ckpt path")
     p_ana.add_argument("--beat-device", default="cpu", help="Beat This! device (cpu/cuda)")
     p_ana.add_argument("--beat-strict", action="store_true",
                        help="Explicit --beat-backend beat-this failure exits non-zero "
-                            "instead of falling back to librosa (auto always falls back)")
+                            "instead of falling back to librosa (auto cross-check "
+                            "failure is recorded, never fatal)")
     p_ana.add_argument("--no-prep-cache", action="store_true",
                        help="Recompute beat/key/phrase analysis even if a cached prep report exists")
     p_ana.add_argument("-o", "--out", help="Save full JSON report to this path")

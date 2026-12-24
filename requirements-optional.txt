@@ -10,16 +10,18 @@ static-ffmpeg>=2.5
 # Official PyPI package is beat-this>=1.1 (older docs pointing at a
 # GitHub zip are stale). Full dependency set:
 #   pip install beat-this rotary-embedding-torch
-# which pulls torch>=2, einops, soxr, tqdm (listed here so the
-# requirement is explicit, not assumed from other tiers).
-# Enable: audio_prep.py analyze --beat-backend beat-this
-#         (tab_pipeline.py passes --beat-backend/--beat-checkpoint/
+# which pulls torch>=2, torchaudio (beat-this imports it at top level;
+# version-bound to torch -- installing beat-this brings torchaudio back
+# even though the rest of this project removed it), einops, soxr.
+# Enable: audio_prep.py analyze --beat-backend beat-this|auto
+#         (auto = librosa grid primary + Beat This! cross-check only;
+#          tab_pipeline.py passes --beat-backend/--beat-checkpoint/
 #          --beat-device/--beat-strict through)
 # beat-this>=1.1
 # rotary-embedding-torch
+# torchaudio
 # einops
 # soxr
-# tqdm
 #
 # MuScriptor / guitab transcription backends are NOT pip-installed by
 # this project at all: weights are CC BY-NC (MuScriptor, gated on HF)
