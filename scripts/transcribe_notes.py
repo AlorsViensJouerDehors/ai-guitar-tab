@@ -36,6 +36,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
 
 from audio_prep import load_mono, load_stereo, parse_timestamp, stereo_pan_report
+import external_backend as eb
 from fretboard_solver import resolve_tuning, solve_fingering
 from gp_tool import QUARTER_TICKS, decompose_ticks_to_durations, duration_ticks
 
@@ -509,45 +510,31 @@ def dual_guitar_gate(left: list[dict[str, Any]], right: list[dict[str, Any]],
     }
 
 
-def run_external_transcriber(wav_path: Path, engine: str) -> list[dict[str, Any]]:
-    """Optional external transcription backend interface.
+def run_external_transcriber(wav_path: Path, engine: str,
+                             weights_path: str | None = None,
+                             instrument_filter: str | None = None,
+                             timeout_sec: float = 1800.0) -> list[dict[str, Any]]:
+    """Optional external transcription backend (protocol v1).
 
-    - engine='muscriptor': uses a user-installed `muscriptor` package if
-      present. Weights are NOT bundled (CC BY-NC); users download them
-      themselves. Raises with guidance when unavailable.
-    - engine='external': runs AI_GUITAR_TAB_TRANSCRIBER_CMD template with
-      {input} {output}; the command must write events JSON
-      [{start,end,pitch,amp}, ...]. No third-party (e.g. GPL) code is
-      vendored or imported by this project.
+    engine='external'|'guitab'|'muscriptor' all run the user-configured
+    AI_GUITAR_TAB_TRANSCRIBER_CMD template ({input} {output}, no shell)
+    and validate/normalise its notes JSON via external_backend. This
+    project never imports external backend code and never bundles or
+    downloads weights: MuScriptor (CC BY-NC, gated) and guitab
+    (CC BY-NC-SA) stay user-installed wrappers — MuScriptor in
+    particular is a stub here, its API is not called directly; without
+    a configured wrapper the error carries the gated-licence steps.
+    string/fret/instrument/technique fields are preserved (see
+    quantize_events_to_tab_json for how string/fret constrains fingering).
     """
-    if engine == "muscriptor":
-        try:
-            import muscriptor  # type: ignore
-        except ImportError as exc:
-            raise RuntimeError(
-                "MuScriptor backend not installed. Install it yourself and download "
-                "its weights (CC BY-NC, non-commercial) from Hugging Face, or use "
-                "--engine basic-pitch / external. This project bundles no weights."
-            ) from exc
-        raise RuntimeError(
-            "muscriptor package found but its API varies by version; wrap it via "
-            "--engine external with AI_GUITAR_TAB_TRANSCRIBER_CMD instead."
-        )
-    import shlex
-    import subprocess as _sp
-    tmpl = os.environ.get("AI_GUITAR_TAB_TRANSCRIBER_CMD")
-    if not tmpl:
-        raise RuntimeError("engine=external requires AI_GUITAR_TAB_TRANSCRIBER_CMD template with {input} {output}")
-    with tempfile.TemporaryDirectory(prefix="gtab_ext_") as tmp:
-        out_json = Path(tmp) / "events.json"
-        cmd = tmpl.format(input=shlex.quote(str(wav_path)), output=shlex.quote(str(out_json)))
-        _sp.check_call(cmd, shell=True)
-        events = json.loads(out_json.read_text(encoding="utf-8"))
-    for e in events:
-        e.setdefault("dur", max(0.02, float(e["end"]) - float(e["start"])))
-        e.setdefault("amp", float(e.get("confidence", 0.7)))
-        e.setdefault("bend_semis", 0.0)
-    return events
+    if engine not in ("external", "guitab", "muscriptor"):
+        raise eb.BackendError(f"unknown external engine {engine!r}")
+    pf = eb.preflight(engine, weights_path=weights_path)
+    if not pf.ok:
+        raise eb.BackendError("; ".join(pf.problems) + "\n" + pf.guidance)
+    return eb.run_transcriber_cmd(
+        wav_path, backend=engine, timeout_sec=timeout_sec,
+        instrument_filter=instrument_filter)
 
 
 # Per-bar quantization grids: name -> (tick offsets within a beat, penalty).
@@ -685,6 +672,21 @@ def quantize_events_to_tab_json(
         prefer_pos=prefer_pos, prefer_open=prefer_open)
     open_pitches = resolve_tuning(tuning, capo=capo)
     pos_to_sf = dict(zip(ordered, solved_sf))
+    # External backends (e.g. guitab) may supply string/fret per note:
+    # when every note in a slot carries a consistent assignment (unique
+    # strings, open_pitch+fret == pitch in this tuning) it is a hard
+    # constraint and overrides the solver — that fingering is the whole
+    # point of such backends. Partial/inconsistent data falls back to
+    # the solver untouched.
+    for pos in ordered:
+        evs = clean_buckets[pos]
+        if evs and all("string" in e and "fret" in e for e in evs):
+            sf = [(int(e["string"]), int(e["fret"])) for e in evs]
+            if (len({st for st, _ in sf}) == len(sf)
+                    and all(1 <= st <= len(open_pitches)
+                            and open_pitches[st - 1] + fr == e["pitch"]
+                            for (st, fr), e in zip(sf, evs))):
+                pos_to_sf[pos] = sorted(sf, key=lambda x: -x[0])
 
     measures: list[dict[str, Any]] = []
     for bar_idx in range(n_bars):
@@ -718,6 +720,15 @@ def quantize_events_to_tab_json(
                 meta = pitch_meta.get(open_pitches[st_num - 1] + fret, {})
                 bend_s = float(meta.get("bend_semis", 0.0))
                 flags = ["b1"] if bend_s >= 1.6 else ["b0.5"] if bend_s >= 0.75 else []
+                tech = str(meta.get("technique", "")).strip().lower()
+                tech_flag = {"hammer": "hp", "hammer-on": "hp", "pull": "hp",
+                             "pull-off": "hp", "slide": "s", "mute": "pm",
+                             "palm-mute": "pm", "palm_mute": "pm",
+                             "harmonic": "nh", "vibrato": "v"}.get(tech)
+                if tech_flag and tech_flag not in flags:
+                    flags.append(tech_flag)
+                elif tech == "bend" and not flags:
+                    flags.append("b0.5")
                 notes_payload.append([st_num, fret, ",".join(flags)] if flags
                                      else [st_num, fret])
             for p_i, spec in enumerate(dur_parts):
@@ -801,8 +812,20 @@ def main() -> int:
     parser.add_argument("--crepe-model", default="full", choices=["tiny", "full"],
                         help="TorchCREPE model size: tiny|full only (torchcrepe has no small/medium/large; "
                              "full is ~20x tiny on CPU, ~6x realtime — prefer tiny/swift-f0, full for solo segments)")
-    parser.add_argument("--engine", default="basic-pitch", choices=["basic-pitch", "muscriptor", "external"],
-                        help="Transcription backend (muscriptor/external are user-installed, no bundled weights/code)")
+    parser.add_argument("--engine", default="basic-pitch",
+                        choices=["basic-pitch", "muscriptor", "guitab", "external"],
+                        help="Transcription backend (muscriptor/guitab/external are user-installed "
+                             "wrappers via AI_GUITAR_TAB_TRANSCRIBER_CMD protocol v1; "
+                             "no bundled weights/code, nothing is downloaded)")
+    parser.add_argument("--weights", help="External backend weights path (existence-checked at "
+                                           "preflight and recorded in summary; never downloaded)")
+    parser.add_argument("--model-size", help="External backend model size label (e.g. small/medium/large; "
+                                              "recorded in summary only)")
+    parser.add_argument("--backend-instrument",
+                        help="Keep only this instrument from multi-instrument backend output "
+                             "(default: guitar for muscriptor, no filter otherwise)")
+    parser.add_argument("--external-timeout", type=float, default=1800.0,
+                        help="External backend subprocess timeout seconds (default 1800)")
     parser.add_argument("--channel", default="mono",
                         choices=["mono", "left", "right", "mid", "side", "both", "auto"],
                         help="Stereo channel: both = transcribe L and R separately and merge/dedupe "
@@ -813,6 +836,18 @@ def main() -> int:
     parser.add_argument("--crepe-out", help="Optional JSON path for F0 lead contour report")
     parser.add_argument("--raw-events-out", help="Optional JSON path for raw cleaned note events")
     args = parser.parse_args()
+
+    # Preflight external backends BEFORE loading audio / any separation
+    # upstream: missing wrapper/weights must fail in seconds with licence
+    # guidance, not after minutes of Demucs in the pipeline.
+    backend_instrument = args.backend_instrument or (
+        "guitar" if args.engine == "muscriptor" else None)
+    if args.engine != "basic-pitch":
+        pf = eb.preflight(args.engine, weights_path=args.weights)
+        if not pf.ok:
+            print(f"[transcribe] backend preflight failed: "
+                  f"{'; '.join(pf.problems)}\n{pf.guidance}", file=sys.stderr)
+            return 2
 
     src = Path(args.audio)
     prep: dict[str, Any] = {}
@@ -894,7 +929,10 @@ def main() -> int:
                     max_freq=max_freq,
                 )
             else:
-                raw = run_external_transcriber(wav_tmp, args.engine)
+                raw = run_external_transcriber(
+                    wav_tmp, args.engine, weights_path=args.weights,
+                    instrument_filter=backend_instrument,
+                    timeout_sec=args.external_timeout)
         events = suppress_overtone_ghosts(raw, min_amp=args.min_amp)
         for e in events:
             e.setdefault("confidence", round(float(e.get("amp", 0.7)), 3))
@@ -976,7 +1014,13 @@ def main() -> int:
         "cleaned_notes": len(cleaned),
         "bars_generated": len(tab_json["tracks"][0]["measures"]),
         "channel_mode": channel_mode,
+        "engine": args.engine,
     }
+    if args.engine != "basic-pitch":
+        summary["backend"] = {"protocol": eb.PROTOCOL_VERSION,
+                              "weights": args.weights,
+                              "model_size": args.model_size,
+                              "instrument_filter": backend_instrument}
     if dual_gate is not None:
         summary["dual_guitar_gate"] = dual_gate
 

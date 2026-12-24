@@ -22,6 +22,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 
 sys.path.insert(0, str(SCRIPT_DIR))
 from audio_prep import TAB_CACHE_ROOT, safe_slug
+import external_backend as eb
 
 
 def run_step(cmd: list[str], label: str) -> str:
@@ -58,7 +59,22 @@ def main() -> int:
     parser.add_argument("--f0-engine", default="auto", choices=["auto", "swiftf0", "crepe"])
     parser.add_argument("--crepe", action="store_true", help="Legacy alias for --f0")
     parser.add_argument("--crepe-model", default="full", choices=["tiny", "full"])
-    parser.add_argument("--engine", default="basic-pitch", choices=["basic-pitch", "muscriptor", "external"])
+    parser.add_argument("--engine", default="basic-pitch",
+                        choices=["basic-pitch", "muscriptor", "guitab", "external"],
+                        help="Transcription backend; muscriptor/guitab/external are user "
+                             "wrappers (AI_GUITAR_TAB_TRANSCRIBER_CMD protocol v1), "
+                             "no bundled/downloaded weights")
+    parser.add_argument("--weights", help="External backend weights path (preflight-checked, never downloaded)")
+    parser.add_argument("--model-size", help="External backend model size label (recorded only)")
+    parser.add_argument("--backend-instrument", help="Instrument filter for multi-instrument backends")
+    parser.add_argument("--beat-backend", default="librosa", choices=["librosa", "beat-this", "auto"],
+                        help="Beat tracker passed to audio_prep analyze (beat-this = optional "
+                             "MIT package, user-installed, weights not bundled)")
+    parser.add_argument("--beat-checkpoint", default="small0",
+                        help="Beat This! checkpoint name or local .ckpt path")
+    parser.add_argument("--beat-device", default="cpu", help="Beat This! device (cpu/cuda)")
+    parser.add_argument("--beat-strict", action="store_true",
+                        help="Explicit beat-this failure exits non-zero instead of librosa fallback")
     parser.add_argument("--channel", default="auto",
                         choices=["mono", "left", "right", "mid", "side", "both", "auto"],
                         help="auto (default): transcribe L+R separately and merge when the guitar stem "
@@ -72,6 +88,21 @@ def main() -> int:
     parser.add_argument("--overlap", type=float, default=0.25, help="Demucs overlap (part of separation cache key)")
     args = parser.parse_args()
 
+    # Preflight optional backends BEFORE separation: a missing wrapper or
+    # typo'd checkpoint must fail in seconds, not after a Demucs run.
+    if args.engine != "basic-pitch":
+        pf = eb.preflight(args.engine, weights_path=args.weights)
+        if not pf.ok:
+            print(f"[pipeline] backend preflight failed: "
+                  f"{'; '.join(pf.problems)}\n{pf.guidance}", file=sys.stderr)
+            return 2
+    if args.beat_backend != "librosa":
+        problem = eb.validate_beat_checkpoint(args.beat_checkpoint)
+        if problem:
+            print(f"[pipeline] beat preflight failed: {problem}\n"
+                  f"{eb.BACKENDS['beat-this'].guidance}", file=sys.stderr)
+            return 2
+
     audio_path = Path(args.audio).resolve()
     out_dir = Path(args.out_dir) if args.out_dir else (TAB_CACHE_ROOT / safe_slug(audio_path.stem))
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -84,7 +115,12 @@ def main() -> int:
 
     # 1. Audio prep (separation + beat/key/structure)
     prep_cmd = [py, str(SCRIPT_DIR / "audio_prep.py"), "analyze", str(audio_path), "--beats-per-bar", str(args.beats_per_bar),
-                "--shifts", str(args.shifts), "--overlap", str(args.overlap), "-o", str(prep_json)]
+                "--shifts", str(args.shifts), "--overlap", str(args.overlap),
+                "--beat-backend", args.beat_backend,
+                "--beat-checkpoint", args.beat_checkpoint,
+                "--beat-device", args.beat_device,
+                *(["--beat-strict"] if args.beat_strict else []),
+                "-o", str(prep_json)]
     if args.bpm:
         prep_cmd += ["--bpm", str(args.bpm)]
     run_step(prep_cmd, "1/5 Audio Prep (Demucs Cache + Beat Grid + Key + Structure)")
@@ -129,6 +165,12 @@ def main() -> int:
         print(f"[pipeline] stereo_guitar corr={pan.get('lr_correlation')} "
               f"side/mid={pan.get('side_to_mid_db')}dB -> --channel {channel}")
     tr_cmd += ["--engine", args.engine, "--channel", channel]
+    if args.weights:
+        tr_cmd += ["--weights", args.weights]
+    if args.model_size:
+        tr_cmd += ["--model-size", args.model_size]
+    if args.backend_instrument:
+        tr_cmd += ["--backend-instrument", args.backend_instrument]
     if args.crepe or args.f0:
         tr_cmd += ["--f0", "--f0-engine", args.f0_engine,
                    "--crepe-model", args.crepe_model,

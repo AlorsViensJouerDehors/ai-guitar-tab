@@ -29,6 +29,8 @@ import numpy as np
 import soundfile as sf
 
 SKILL_DIR = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import external_backend as eb  # noqa: E402
 
 
 def resolve_workspace_root(skill_dir: Path) -> Path:
@@ -257,16 +259,17 @@ def find_or_separate_stems(
 
     if backend == "external":
         # External separator interface (e.g. BS-RoFormer via audio-separator):
-        # AI_GUITAR_TAB_SEPARATOR_CMD is a shell template with {input} {outdir};
-        # it must write <stem>.wav files into {outdir}. No third-party code or
+        # AI_GUITAR_TAB_SEPARATOR_CMD is a command template with {input}
+        # {outdir} (run without a shell, see external_backend); it must
+        # write <stem>.wav files into {outdir}. No third-party code or
         # weights are bundled with this project.
-        import shlex
         tmpl = os.environ.get("AI_GUITAR_TAB_SEPARATOR_CMD")
         if not tmpl:
             raise RuntimeError("backend=external requires AI_GUITAR_TAB_SEPARATOR_CMD env template with {input} {outdir}")
         cache_dir.mkdir(parents=True, exist_ok=True)
-        cmd = tmpl.format(input=shlex.quote(str(audio_path)), outdir=shlex.quote(str(cache_dir)))
-        subprocess.check_call(cmd, shell=True)
+        eb.run_template_cmd(tmpl, {"input": str(audio_path),
+                                   "outdir": str(cache_dir)},
+                            label="external separator")
         saved = {s_: str(cache_dir / f"{s_}.wav") for s_ in wanted if (cache_dir / f"{s_}.wav").exists()}
         if not saved:
             raise RuntimeError(f"External separator produced no stems in {cache_dir}")
@@ -642,6 +645,15 @@ def grid_from_beats_downbeats(
         anchor = float(beats_arr[0])
     grid_diffs = np.mod(beats_arr - anchor + 0.5 * beat_dur, beat_dur) - 0.5 * beat_dur
     jitter_ms = round(float(np.std(grid_diffs) * 1000.0), 1)
+    spacing_warning = None
+    if len(down_arr) >= 3:
+        med_spacing = float(np.median(np.diff(down_arr)))
+        expected = beats_per_bar * beat_dur
+        if expected > 0 and abs(med_spacing - expected) / expected > 0.15:
+            spacing_warning = (
+                f"downbeat spacing {med_spacing:.3f}s != {beats_per_bar} beats "
+                f"({expected:.3f}s): time-signature inference or pickup bar "
+                "may be off; first_downbeat may be a pickup, not bar 1")
     candidates = []
     for cand in (bpm, round(bpm / 2.0, 2), round(bpm * 2.0, 2)):
         if all(abs(cand - prev) > 3.5 for prev in candidates):
@@ -662,6 +674,8 @@ def grid_from_beats_downbeats(
         "tracked_beat_count": int(len(beats_arr)),
         "beat_times": _anchored_beat_times(beats_arr, anchor, beat_dur),
         "downbeat_times": [round(float(d), 4) for d in down_arr],
+        **({"downbeat_spacing_warning": spacing_warning}
+           if spacing_warning else {}),
     }
 
 
@@ -672,7 +686,12 @@ def estimate_beat_grid_beat_this(
     device: str = "cpu",
 ) -> dict[str, Any]:
     """Beat This! grid for a full-mix file. Raises ImportError with install
-    instructions when the optional package is absent."""
+    instructions when the optional package is absent. Checkpoint names are
+    validated first so a typo fails fast instead of triggering a doomed
+    auto-download; nothing is downloaded by this project itself."""
+    problem = eb.validate_beat_checkpoint(checkpoint)
+    if problem:
+        raise ValueError(problem + "\n" + eb.BACKENDS["beat-this"].guidance)
     try:
         from beat_this.inference import File2Beats
     except ImportError as exc:
@@ -688,6 +707,15 @@ def estimate_beat_grid_beat_this(
     grid = grid_from_beats_downbeats(beats, downbeats, beats_per_bar=beats_per_bar)
     grid["beat_backend"] = "beat-this"
     grid["beat_checkpoint"] = checkpoint
+    try:
+        from importlib.metadata import version as _pkg_version
+        grid["beat_this_version"] = _pkg_version("beat-this")
+    except Exception:
+        grid["beat_this_version"] = None
+    ckpt_path = Path(checkpoint).expanduser()
+    if ckpt_path.exists():  # local offline checkpoint: pin its identity
+        grid["beat_checkpoint_sha256"] = hashlib.sha256(
+            ckpt_path.read_bytes()).hexdigest()
     return grid
 
 
@@ -695,8 +723,12 @@ def select_beat_grid(
     backend: str,
     librosa_grid_fn,
     beat_this_grid_fn,
+    strict: bool = False,
 ) -> dict[str, Any]:
-    """Backend dispatch with loud fallback. backend: librosa|beat-this|auto."""
+    """Backend dispatch with loud fallback. backend: librosa|beat-this|auto.
+    strict=True: an explicitly requested beat-this failure propagates
+    (non-zero exit upstream) instead of silently degrading; auto always
+    falls back. Default keeps the historical fallback behaviour."""
     if backend == "librosa":
         grid = librosa_grid_fn()
         grid.setdefault("beat_backend", "librosa")
@@ -706,6 +738,8 @@ def select_beat_grid(
     try:
         return beat_this_grid_fn()
     except Exception as exc:  # import, download or runtime failure
+        if strict and backend == "beat-this":
+            raise
         print(f"[audio_prep] WARNING: Beat This! backend unavailable ({exc}); "
               "falling back to librosa beat grid.", file=sys.stderr)
         grid = librosa_grid_fn()
@@ -826,8 +860,15 @@ def analyze_song(
     beat_backend: str = "librosa",
     beat_checkpoint: str = "small0",
     beat_device: str = "cpu",
+    beat_strict: bool = False,
     use_prep_cache: bool = True,
 ) -> dict[str, Any]:
+    # Preflight before separation: a typo'd checkpoint must not cost a
+    # Demucs run (or trigger a doomed checkpoint download).
+    if beat_backend != "librosa":
+        problem = eb.validate_beat_checkpoint(beat_checkpoint)
+        if problem:
+            raise ValueError(problem + "\n" + eb.BACKENDS["beat-this"].guidance)
     audio_path = audio_path.resolve()
     if not audio_path.exists():
         raise FileNotFoundError(f"Audio not found: {audio_path}")
@@ -848,7 +889,7 @@ def analyze_song(
         "no_separate": no_separate, "shifts": shifts, "overlap": overlap,
         "segment": segment, "backend": backend,
         "beat_backend": beat_backend, "beat_checkpoint": beat_checkpoint,
-        "beat_device": beat_device,
+        "beat_device": beat_device, "beat_strict": beat_strict,
         "stems_dir": str(stems_dir) if stems_dir else None,
     }
     prep_path = prep_cache_path(audio_path, stems, prep_params)
@@ -898,7 +939,8 @@ def analyze_song(
             beat_backend, _librosa_grid,
             lambda: estimate_beat_grid_beat_this(
                 audio_path, beats_per_bar=beats_per_bar,
-                checkpoint=beat_checkpoint, device=beat_device))
+                checkpoint=beat_checkpoint, device=beat_device),
+            strict=beat_strict)
 
     # Also locate exact guitar first onset for tight bar-1 alignment reference
     g_rms_arr = librosa.feature.rms(y=guitar_mono, frame_length=1024, hop_length=256)[0]
@@ -906,6 +948,11 @@ def analyze_song(
     g_aud = np.where(g_db_arr > (float(np.percentile(g_db_arr, 95)) - 26.0))[0]
     grid["guitar_start_sec"] = round(float(g_aud[0] * 256 / sr), 4) if len(g_aud) else 0.0
     grid.setdefault("first_sound_sec", grid["guitar_start_sec"])
+    if (grid.get("beat_backend") == "beat-this"
+            and grid["guitar_start_sec"] < grid["first_downbeat_sec"] - grid["beat_dur_sec"]):
+        grid["first_downbeat_warning"] = (
+            "guitar starts >1 beat before first_downbeat: first downbeat "
+            "may be a pickup/bar-2 anchor, check bar numbering")
     if grid.get("beat_backend") == "beat-this":
         grid["bpm_source"] = f"beat_this_{beat_checkpoint}"
     else:
@@ -1572,6 +1619,9 @@ def main() -> int:
     p_ana.add_argument("--beat-checkpoint", default="small0",
                        help="Beat This! checkpoint: small0 (~8MB, default), final0 (~78MB) or local .ckpt path")
     p_ana.add_argument("--beat-device", default="cpu", help="Beat This! device (cpu/cuda)")
+    p_ana.add_argument("--beat-strict", action="store_true",
+                       help="Explicit --beat-backend beat-this failure exits non-zero "
+                            "instead of falling back to librosa (auto always falls back)")
     p_ana.add_argument("--no-prep-cache", action="store_true",
                        help="Recompute beat/key/phrase analysis even if a cached prep report exists")
     p_ana.add_argument("-o", "--out", help="Save full JSON report to this path")
@@ -1644,6 +1694,7 @@ def main() -> int:
         beat_backend=args.beat_backend,
         beat_checkpoint=args.beat_checkpoint,
         beat_device=args.beat_device,
+        beat_strict=args.beat_strict,
         use_prep_cache=not args.no_prep_cache,
     )
     if args.out:

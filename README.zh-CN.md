@@ -118,9 +118,12 @@ python scripts/gp_tool.py practice "final.tab.json" \
 | 后端 | 启用方式 | 许可证 / 打包情况 |
 | :--- | :--- | :--- |
 | SwiftF0（默认 F0） | `requirements-f0.txt` / `pip install swift-f0` | MIT，132KB ONNX；TorchCREPE 为回退（CPU `full` 约 6 倍实时——优先 SwiftF0/`tiny`，`full` 只跑 solo 段） |
-| Beat This! 节拍/重拍 | 先 `pip install beat-this rotary-embedding-torch`，再 `audio_prep.py analyze --beat-backend beat-this` | CPJKU，代码与权重 MIT；权重**不打包**（`small0` 约 8MB 首次自动下载）；装不上回退 librosa 网格并记录 `beat_backend_fallback`。默认仍是 librosa |
-| MuScriptor | `transcribe_notes.py --engine muscriptor` | 用户自装；权重 CC BY-NC（非商用）且**不打包**——商用前先看清它的条款 |
-| 外部转写 / 分离器 | `--engine external`（`AI_GUITAR_TAB_TRANSCRIBER_CMD`）/ `separate --backend external`（`AI_GUITAR_TAB_SEPARATOR_CMD`） | 你自己的命令模板（例如你自行取得的 RoFormer 分离器）；本仓库不附带此类权重——网上流传的吉他分离权重不少是许可证不明或非商用，这正是它们只做 external 的原因 |
+| Beat This! 节拍/重拍 | 先 `pip install beat-this rotary-embedding-torch`（官方 PyPI `beat-this>=1.1`，另需 torch>=2/einops/soxr/tqdm），再 `audio_prep.py analyze --beat-backend beat-this`（pipeline 同名参数透传） | CPJKU，代码与权重 MIT；权重**不打包**（`small0` 约 8.1MB / `final0` 约 78MB 首次自动下载，也可传本地 `.ckpt` 离线用）；装不上回退 librosa 网格并记录 `beat_backend_fallback`（`--beat-strict` 让显式 beat-this 失败直接非零退出）。作者 caveat：部分训练文件为版权/有限 CC 音乐，需自行评估对使用场景的影响。danmor/guitab 里的 int8 ONNX 是第三方转制、非 CPJKU 官方发布。默认仍是 librosa |
+| MuScriptor | `--engine muscriptor` + 你自己的 wrapper（`AI_GUITAR_TAB_TRANSCRIBER_CMD`） | 权重 CC BY-NC 4.0 且在 Hugging Face 上 **gated**（先在 MuScriptor/muscriptor-small\|medium\|large 模型页接受许可，再 `hf auth login` / 设 `HF_TOKEN`）；仅非商用，**本仓库不打包、不代下载**，也不直接调用其 API（桩）——把你的安装包装成输出协议 v1 JSON，默认按 `--backend-instrument guitar` 过滤 |
+| guitab | `--engine guitab` + 你自己的 wrapper（`AI_GUITAR_TAB_TRANSCRIBER_CMD`） | 代码 MIT，权重 CC BY-NC-SA 4.0（danmor/guitab）——非商用**且 share-alike**，分发的衍生作品可能继承 SA 义务；权重自行下载，输入域是 solo guitar（喂隔离吉他轨），输出带 `string`/`fret` 指法才不会丢 |
+| 外部转写 / 分离器 | `--engine external`（`AI_GUITAR_TAB_TRANSCRIBER_CMD`）/ `separate --backend external`（`AI_GUITAR_TAB_SEPARATOR_CMD`） | 你自己的命令模板（例如你自行取得的 RoFormer 分离器），**不经 shell** 执行；本仓库不附带此类权重——网上流传的吉他分离权重不少是许可证不明或非商用，这正是它们只做 external 的原因 |
+
+**外部转写协议 v1**（`scripts/external_backend.py`）：wrapper 命令模板须含 `{input}`（WAV 路径）与 `{output}`（要写的 JSON 路径），含空格路径安全。输出为裸列表或 `{"protocol": 1, "backend": "...", "notes": [...]}`；每音必需 `start`/`end`（秒，end>start）与 `pitch`（MIDI 整数），可选 `amp`/`confidence` 0–1 或 `velocity` 1–127、`string`+`fret`（成对出现；整 slot 一致时覆盖指法求解器）、`instrument`、`technique`（bend/slide/hammer/pull/mute/harmonic/vibrato → 草稿标记）、`bend_semis`；别名 `onset`/`offset`/`midi` 可用。输出先校验再进草稿——坏 span/音高直接可行动报错，不会静默错谱。`--weights`/`--model-size` 只做存在性校验与记录，永不下载。缺 wrapper/权重或 Beat This! checkpoint 拼写错误都在**分轨前 preflight** 失败。可用自带 mock 试通：`AI_GUITAR_TAB_TRANSCRIBER_CMD="python3 scripts/mock_external_backend.py {input} {output}" python3 scripts/transcribe_notes.py guitar.wav -o draft.tab.json --engine external`。
 
 ### 尚未进入本仓库的实验（诚实状态）
 

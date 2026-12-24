@@ -5,7 +5,23 @@
 static-ffmpeg>=2.5
 #
 # Beat This! beat/downbeat backend (CPJKU, ISMIR 2024; MIT code and
-# weights, weights NOT bundled — small0 ~8MB / final0 ~78MB download
-# on first use). Enable: audio_prep.py analyze --beat-backend beat-this
-# beat-this>=1.0
+# weights, weights NOT bundled — small0 ~8.1MB / final0 ~78MB download
+# on first use, or pass a local .ckpt path for offline use).
+# Official PyPI package is beat-this>=1.1 (older docs pointing at a
+# GitHub zip are stale). Full dependency set:
+#   pip install beat-this rotary-embedding-torch
+# which pulls torch>=2, einops, soxr, tqdm (listed here so the
+# requirement is explicit, not assumed from other tiers).
+# Enable: audio_prep.py analyze --beat-backend beat-this
+#         (tab_pipeline.py passes --beat-backend/--beat-checkpoint/
+#          --beat-device/--beat-strict through)
+# beat-this>=1.1
 # rotary-embedding-torch
+# einops
+# soxr
+# tqdm
+#
+# MuScriptor / guitab transcription backends are NOT pip-installed by
+# this project at all: weights are CC BY-NC (MuScriptor, gated on HF)
+# / CC BY-NC-SA (guitab), user-downloaded and wrapped via
+# AI_GUITAR_TAB_TRANSCRIBER_CMD protocol v1 (see README).
