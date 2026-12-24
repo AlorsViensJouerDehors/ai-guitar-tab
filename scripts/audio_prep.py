@@ -780,6 +780,39 @@ def _save_prep_cache(path: Path, rep: dict) -> None:
         pass  # cache is an optimisation; failure must not fail analyze
 
 
+
+def phrase_feature_vector(bar_vecs: list[np.ndarray],
+                          p_bars: list[dict[str, Any]]) -> np.ndarray:
+    """4-bar phrase feature: per-bar chroma (48 dims) + energy dims.
+
+    Chroma alone grouped a whole same-chord-loop song into one phrase
+    group (corn wave: drums absent -64dB for 16 bars, then -21dB —
+    an obvious section change the map never showed). Appended dims:
+    drums-present (binary, weight 1.5 — section-defining), scaled
+    guitar/other energy (weight 0.75). Same-chroma phrases split when
+    drums enter; dynamics wobble within a section does not."""
+    vec = np.concatenate(bar_vecs) if bar_vecs else np.zeros(0)
+    if len(vec) < 48:
+        vec = np.pad(vec, (0, 48 - len(vec)))
+
+    def scaled(db: float | None) -> float:
+        if db is None:
+            return 0.0
+        return float(np.clip((db + 55.0) / 35.0, 0.0, 1.0))
+
+    g_db = energy_mean_db([b["guitar_db"] for b in p_bars])
+    o_db = (energy_mean_db([b["other_db"] for b in p_bars])
+            if p_bars and p_bars[0]["other_db"] is not None else None)
+    d_db = (energy_mean_db([b["drums_db"] for b in p_bars])
+            if p_bars and p_bars[0]["drums_db"] is not None else None)
+    drums_present = 1.0 if (d_db is not None and d_db > -35.0) else 0.0
+    energy = np.array([1.5 * drums_present,
+                       0.75 * scaled(g_db),
+                       0.75 * scaled(o_db)])
+    vec = np.concatenate([vec, energy])
+    norm = np.linalg.norm(vec)
+    return vec / norm if norm > 1e-6 else vec
+
 def analyze_song(
     audio_path: Path,
     stems_dir: Path | None = None,
@@ -954,11 +987,9 @@ def analyze_song(
     phrase_vecs: list[np.ndarray] = []
     for p_start in range(0, n_bars, 4):
         p_bars = bars_summary[p_start : p_start + 4]
-        vec = np.concatenate([bar_vectors[i] for i in range(p_start, min(n_bars, p_start + 4))])
-        if len(vec) < 48:
-            vec = np.pad(vec, (0, 48 - len(vec)))
-        norm = np.linalg.norm(vec)
-        vec = vec / norm if norm > 1e-6 else vec
+        vec = phrase_feature_vector(
+            [bar_vectors[i] for i in range(p_start, min(n_bars, p_start + 4))],
+            p_bars)
         phrase_vecs.append(vec)
         avg_g = energy_mean_db([b["guitar_db"] for b in p_bars])
         avg_o = energy_mean_db([b["other_db"] for b in p_bars]) if p_bars[0]["other_db"] is not None else None

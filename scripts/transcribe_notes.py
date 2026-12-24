@@ -173,6 +173,40 @@ def suppress_overtone_ghosts(
     return kept
 
 
+
+def fold_bass_octaves(events: list[dict[str, Any]],
+                      lo: int = 28, hi: int = 55) -> list[dict[str, Any]]:
+    """Fold bass-draft octave outliers toward the median register.
+
+    Basic Pitch on bass stems throws notes an octave up (corn wave
+    draft mixed D4/G3 into the bass track): pitch class is right,
+    register is not, and the fretboard solver happily voices them at
+    the top of the neck. A note is folded by +-12 only when it is
+    BOTH outside the plausible bass band [lo, hi] (E1..G3) AND more
+    than an octave from the (amp-weighted) median pitch — genuine
+    high bass lines inside the band, or a genuinely high-centred
+    part, are left alone. Returns new dicts; count in
+    ``folded_from`` on changed events."""
+    if not events:
+        return events
+    pitches = np.array([e["pitch"] for e in events], dtype=float)
+    amps = np.array([max(0.01, float(e.get("amp", 0.5))) for e in events])
+    order = np.argsort(pitches)
+    cum = np.cumsum(amps[order])
+    median = float(pitches[order[np.searchsorted(cum, cum[-1] / 2.0)]])
+    out = []
+    for e in events:
+        p_ = int(e["pitch"])
+        orig = p_
+        while p_ > hi and p_ > median + 12:
+            p_ -= 12
+        while p_ < lo and p_ < median - 12:
+            p_ += 12
+        if p_ != orig:
+            e = dict(e, pitch=p_, folded_from=orig)
+        out.append(e)
+    return out
+
 def segment_f0_notes(f0: np.ndarray, conf: np.ndarray,
                      times: np.ndarray) -> list[dict[str, Any]]:
     """Segment a monophonic F0 track into notes (conf>0.45 voiced,
@@ -900,6 +934,14 @@ def main() -> int:
         rp = Path(args.raw_events_out)
         rp.parent.mkdir(parents=True, exist_ok=True)
         rp.write_text(json.dumps(cleaned, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    if "bass" in args.tuning:
+        before = len(cleaned)
+        cleaned = fold_bass_octaves(cleaned)
+        n_folded = sum(1 for e in cleaned if "folded_from" in e)
+        if n_folded:
+            print(f"[bass] folded {n_folded}/{before} octave outliers "
+                  "toward median register", file=sys.stderr)
 
     title = args.title or src.stem
     tab_json = quantize_events_to_tab_json(

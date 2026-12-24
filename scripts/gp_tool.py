@@ -2478,6 +2478,33 @@ def lag_warning(lag_ms: float, warped: bool = False) -> str | None:
             "are lag-compensated; check onset_corr_zerolag).")
 
 
+def octave_assessment(avg_chroma: float, avg_oct_cqt: float,
+                      avg_shift_st: float) -> tuple[str | None, str | None]:
+    """(octave_warning, timbre_note) from verify totals.
+
+    A true +-1 octave error shows BOTH a chroma/OctCQT gap AND a large
+    best-lag pitch shift (|shift| >= 5.5 st, halfway to an octave).
+    The gap alone false-positives on bright/strong-harmonic guitar
+    timbres vs the pluck synth (corn wave benchmark: Chroma 88.5,
+    OctCQT 68.8, shift -4.5..0, and the +12 variant scored WORSE —
+    register was right, warning said TOO LOW). Gap-without-shift is
+    reported as a timbre note, not an octave warning."""
+    gap = avg_chroma - avg_oct_cqt
+    if abs(avg_shift_st) >= 5.5 and (gap >= 14.0 or avg_chroma >= 80.0):
+        direction = ("TOO HIGH (likely +1 octave)" if avg_shift_st > 0
+                     else "TOO LOW (likely -1 octave)")
+        return (f"Pitch classes match ({avg_chroma}% Chroma) but 48-bin "
+                f"Octave-CQT is only {avg_oct_cqt}% (pitch shift "
+                f"{avg_shift_st:+.1f} st -> tab sounds {direction})!"), None
+    if avg_chroma >= 80.0 and gap >= 14.0:
+        return None, (f"Chroma/OctCQT gap {gap:.1f}pt but pitch shift only "
+                      f"{avg_shift_st:+.1f} st (<5.5): likely bright-timbre / "
+                      "harmonic-content difference vs synth, NOT an octave "
+                      "error. Confirm with a +12/-12 variant verify before "
+                      "shifting register.")
+    return None, None
+
+
 def cmd_verify(args: argparse.Namespace) -> int:
     """Compare synthesized GP5 track against reference guitar.wav (Chroma + 48-bin Octave-CQT + Onset + Stereo A/B WAV)."""
     _require_dsp()
@@ -2720,13 +2747,9 @@ def cmd_verify(args: argparse.Namespace) -> int:
     lag_warn = lag_warning(auto_lag_ms, warped=bool(beat_times))
     worst = sorted(scored_bars, key=lambda x: (x["octave_cqt_pct"] * 0.6 + x["chroma_pct"] * 0.4))[:5]
 
-    octave_warning = None
-    if scored_bars and ((avg_chroma >= 80.0 and (avg_chroma - avg_oct_cqt) >= 14.0) or abs(avg_shift_st) >= 5.5):
-        direction = "TOO HIGH (likely +1 octave)" if avg_shift_st > 0 else "TOO LOW (likely -1 octave)"
-        octave_warning = (
-            f"Pitch classes match ({avg_chroma}% Chroma) but 48-bin Octave-CQT is only {avg_oct_cqt}% "
-            f"(centroid shift {avg_shift_st:+.1f} st -> tab sounds {direction})!"
-        )
+    octave_warning, octave_timbre_note = (
+        octave_assessment(avg_chroma, avg_oct_cqt, avg_shift_st)
+        if scored_bars else (None, None))
     tuning_shift_warning = None
     if scored_bars and abs(avg_shift_st) >= 0.8 and not octave_warning:
         # >=0.8, not >1.0: a clean +1 semitone tuning error fits shift
@@ -2767,6 +2790,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
         "overall_octave_cqt_pct": avg_oct_cqt,
         "mean_pitch_shift_st": avg_shift_st,
         "octave_warning": octave_warning,
+        "octave_timbre_note": octave_timbre_note,
         "tuning_shift_warning": tuning_shift_warning,
         "silent_excluded_bars": silent_bars,
         "scored_bar_count": len(scored_bars),
@@ -2802,6 +2826,8 @@ def cmd_verify(args: argparse.Namespace) -> int:
             print(f"  [!] LAG WARNING: {lag_warn}")
         if octave_warning:
             print(f"  [!] OCTAVE WARNING: {octave_warning}")
+        if octave_timbre_note:
+            print(f"  [i] Octave-CQT gap note: {octave_timbre_note}")
         if tuning_shift_warning:
             print(f"  [!] TUNING SHIFT WARNING: {tuning_shift_warning}")
         if silent_bars:

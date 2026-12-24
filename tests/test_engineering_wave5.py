@@ -253,3 +253,65 @@ class TestChordProbeIntervalLoad(unittest.TestCase):
                 self.assertIsNotNone(end)
                 self.assertLess(end - start, 6.0)
                 self.assertGreater(start, 50.0)
+
+
+class TestOctaveWarningGate(unittest.TestCase):
+    def test_corn_wave_bright_timbre_no_warning(self):
+        # measured false positive: 88.5 / 68.8 / shift -4.5 (and 0.0)
+        for shift in (-4.5, 0.0, -1.2):
+            warn, note = gp_tool.octave_assessment(88.5, 68.8, shift)
+            self.assertIsNone(warn, shift)
+            self.assertIsNotNone(note, shift)
+
+    def test_true_octave_error_warns(self):
+        warn, note = gp_tool.octave_assessment(90.0, 55.0, -11.0)
+        self.assertIn("TOO LOW", warn)
+        warn, _ = gp_tool.octave_assessment(90.0, 55.0, 12.0)
+        self.assertIn("TOO HIGH", warn)
+
+    def test_healthy_scores_quiet(self):
+        self.assertEqual(gp_tool.octave_assessment(90.0, 82.0, 0.0),
+                         (None, None))
+
+
+class TestBassOctaveFolding(unittest.TestCase):
+    def ev(self, pitch, amp=0.6):
+        return {"start": 0.0, "end": 0.2, "dur": 0.2, "pitch": pitch,
+                "amp": amp, "bend_semis": 0.0}
+
+    def test_outliers_folded_median_register_kept(self):
+        events = [self.ev(p) for p in (38, 40, 43, 38, 43, 62, 67, 19)]
+        out = tn.fold_bass_octaves(events)
+        pitches = [e["pitch"] for e in out]
+        self.assertEqual(pitches[:5], [38, 40, 43, 38, 43])
+        self.assertEqual(pitches[5], 50)   # D4 -> D3
+        self.assertEqual(pitches[6], 55)   # folded once into band
+        self.assertEqual(pitches[7], 31)   # sub-octave ghost up
+        self.assertEqual(out[5]["folded_from"], 62)
+
+    def test_genuine_high_line_untouched(self):
+        events = [self.ev(p) for p in (50, 52, 55, 53, 50)]
+        out = tn.fold_bass_octaves(events)
+        self.assertEqual([e["pitch"] for e in out], [50, 52, 55, 53, 50])
+        self.assertTrue(all("folded_from" not in e for e in out))
+
+
+class TestPhraseEnergyFeatures(unittest.TestCase):
+    def _vec(self, drums_db, guitar_db=-20.0, other_db=-25.0):
+        bar_vec = np.zeros(12); bar_vec[2] = 1.0  # same chord every bar
+        p_bars = [{"guitar_db": guitar_db, "other_db": other_db,
+                   "drums_db": drums_db}] * 4
+        return ap.phrase_feature_vector([bar_vec] * 4, p_bars)
+
+    def test_drums_entry_splits_same_chroma(self):
+        intro = self._vec(drums_db=-64.0)
+        verse = self._vec(drums_db=-21.0)
+        self.assertLess(float(np.dot(intro, verse)), 0.86)
+
+    def test_same_section_still_matches(self):
+        a = self._vec(drums_db=-21.0)
+        b = self._vec(drums_db=-24.0, guitar_db=-23.0)
+        self.assertGreaterEqual(float(np.dot(a, b)), 0.86)
+        c = self._vec(drums_db=-64.0)
+        d = self._vec(drums_db=-60.0, guitar_db=-22.0)
+        self.assertGreaterEqual(float(np.dot(c, d)), 0.86)
