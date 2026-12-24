@@ -56,6 +56,15 @@ SKILL_DIR = Path(__file__).resolve().parent.parent
 
 
 def resolve_workspace_root(skill_dir: Path) -> Path:
+    """Workspace root for caches/outputs. Resolution order:
+    AI_GUITAR_TAB_WORKSPACE env > agent-skills install layout
+    (<ws>/.agents/skills/<skill>) > the skill/project directory itself.
+
+    Deliberately NOT cwd: the old cwd fallback meant running from a
+    different directory silently missed the stem/prep cache and
+    re-separated whole songs. Set AI_GUITAR_TAB_WORKSPACE (or
+    AI_GUITAR_TAB_CACHE for the cache root only) to relocate; point it
+    at a previous cwd if you have a legacy .cache/ there."""
     env_ws = os.environ.get("AI_GUITAR_TAB_WORKSPACE")
     if env_ws:
         return Path(env_ws).resolve()
@@ -63,7 +72,7 @@ def resolve_workspace_root(skill_dir: Path) -> Path:
         ".agents", ".claude", ".cursor", ".codex", ".gemini"
     }:
         return skill_dir.parent.parent.parent
-    return Path.cwd().resolve()
+    return skill_dir.resolve()
 
 
 WORKSPACE_ROOT = resolve_workspace_root(SKILL_DIR)

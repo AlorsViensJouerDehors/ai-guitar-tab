@@ -32,6 +32,15 @@ SKILL_DIR = Path(__file__).resolve().parent.parent
 
 
 def resolve_workspace_root(skill_dir: Path) -> Path:
+    """Workspace root for caches/outputs. Resolution order:
+    AI_GUITAR_TAB_WORKSPACE env > agent-skills install layout
+    (<ws>/.agents/skills/<skill>) > the skill/project directory itself.
+
+    Deliberately NOT cwd: the old cwd fallback meant running from a
+    different directory silently missed the stem/prep cache and
+    re-separated whole songs. Set AI_GUITAR_TAB_WORKSPACE (or
+    AI_GUITAR_TAB_CACHE for the cache root only) to relocate; point it
+    at a previous cwd if you have a legacy .cache/ there."""
     env_ws = os.environ.get("AI_GUITAR_TAB_WORKSPACE")
     if env_ws:
         return Path(env_ws).resolve()
@@ -39,13 +48,22 @@ def resolve_workspace_root(skill_dir: Path) -> Path:
         ".agents", ".claude", ".cursor", ".codex", ".gemini"
     }:
         return skill_dir.parent.parent.parent
-    return Path.cwd().resolve()
+    return skill_dir.resolve()
 
 
 WORKSPACE_ROOT = resolve_workspace_root(SKILL_DIR)
 CACHE_BASE = Path(os.environ.get("AI_GUITAR_TAB_CACHE", str(WORKSPACE_ROOT / ".cache"))).resolve()
 CACHE_ROOT = CACHE_BASE / "stems"
 TAB_CACHE_ROOT = CACHE_BASE / "tabs"
+
+# The pipeline/analyze only ever needs these four stems. `separate`
+# defaults to the same set: the old default ("all" = 6 stems incl.
+# vocals/piano) missed a pipeline-populated 4-stem cache and silently
+# re-ran full Demucs separation (~1.5x realtime). Pass --stems all
+# explicitly for all six.
+PIPELINE_STEMS = ("guitar", "other", "bass", "drums")
+DEFAULT_STEMS = ",".join(PIPELINE_STEMS)
+ALL_STEMS = ("drums", "bass", "other", "vocals", "guitar", "piano")
 
 NOTE_NAMES = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"]
 
@@ -190,7 +208,7 @@ def _legacy_stem_cache_dir(audio_path: Path, model: str) -> Path:
 
 def find_or_separate_stems(
     audio_path: Path,
-    stems: str = "all",
+    stems: str = DEFAULT_STEMS,
     model: str = "htdemucs_6s",
     backend: str = "demucs",
     device: str = "auto",
@@ -208,10 +226,13 @@ def find_or_separate_stems(
     manifest_path = cache_dir / "manifest.json"
 
     wanted = (
-        ["drums", "bass", "other", "vocals", "guitar", "piano"]
+        list(ALL_STEMS)
         if stems == "all"
         else [s.strip() for s in stems.split(",") if s.strip()]
     )
+    # Cache hit = requested stems are a SUBSET of cached stems (extra
+    # cached stems are fine and returned too); only requesting a stem
+    # that is not cached re-runs separation.
 
     if not force and manifest_path.exists():
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -261,7 +282,8 @@ def find_or_separate_stems(
         from demucs.pretrained import get_model
     except ImportError as exc:
         raise RuntimeError(
-            "Demucs / PyTorch not installed. Install with `pip install demucs torch torchaudio`, "
+            "Demucs / PyTorch not installed. Install with `pip install demucs torch` "
+            "(or requirements-separation.txt; torchaudio is not used), "
             "or pass `--no-separate` / `--stems-dir` if you already have isolated guitar audio."
         ) from exc
 
@@ -704,6 +726,60 @@ def energy_mean_db(db_values: list[float]) -> float:
     return round(float(10.0 * np.log10(np.mean(10.0 ** (np.array(vals) / 10.0)))), 1)
 
 
+# Bump when analyze output semantics change (phrase features, grid
+# fitting, ...) so stale prep reports are never silently reused.
+PREP_CACHE_VERSION = 2
+
+
+def _file_fingerprint(path: Path) -> list:
+    try:
+        st = Path(path).stat()
+        return [str(Path(path).resolve()), st.st_size, int(st.st_mtime)]
+    except OSError:
+        return [str(path), None, None]
+
+
+def prep_cache_path(audio_path: Path, stems: dict, params: dict) -> Path:
+    """Cache file for an analyze() report, keyed by audio + stem file
+    fingerprints (path/size/mtime) and every analysis parameter.
+    analyze recomputes beat grid/key/phrases from scratch (~19s on a
+    full song) even when stems are cached; the pipeline pays that on
+    every run."""
+    key_obj = {
+        "version": PREP_CACHE_VERSION,
+        "audio": _file_fingerprint(audio_path),
+        "stems": {k: _file_fingerprint(Path(v))
+                  for k, v in sorted((stems or {}).items())},
+        "params": params,
+    }
+    fp = hashlib.sha1(json.dumps(key_obj, sort_keys=True).encode()).hexdigest()[:12]
+    return CACHE_BASE / "prep" / f"{safe_slug(Path(audio_path).stem)}_{fp}.json"
+
+
+def _load_prep_cache(path: Path) -> dict | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        rep = data.get("report") if isinstance(data, dict) else None
+        if isinstance(rep, dict) and "beat_grid" in rep:
+            rep = dict(rep)
+            rep["prep_cached"] = True
+            return rep
+    except Exception:
+        pass  # corrupt/foreign cache file -> recompute, never crash
+    return None
+
+
+def _save_prep_cache(path: Path, rep: dict) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"version": PREP_CACHE_VERSION, "report": rep},
+                                  ensure_ascii=False), encoding="utf-8")
+        tmp.replace(path)
+    except Exception:
+        pass  # cache is an optimisation; failure must not fail analyze
+
+
 def analyze_song(
     audio_path: Path,
     stems_dir: Path | None = None,
@@ -717,6 +793,7 @@ def analyze_song(
     beat_backend: str = "librosa",
     beat_checkpoint: str = "small0",
     beat_device: str = "cpu",
+    use_prep_cache: bool = True,
 ) -> dict[str, Any]:
     audio_path = audio_path.resolve()
     if not audio_path.exists():
@@ -728,10 +805,24 @@ def analyze_song(
         stems = manifest.get("stems", {})
     elif not no_separate:
         # First check if cached guitar/other/bass already exists; if drums missing we can still check if cache exists
-        manifest = find_or_separate_stems(audio_path, stems="guitar,other,bass,drums",
+        manifest = find_or_separate_stems(audio_path, stems=DEFAULT_STEMS,
                                           shifts=shifts, overlap=overlap,
                                           segment=segment, backend=backend)
         stems = manifest.get("stems", {})
+
+    prep_params = {
+        "forced_bpm": forced_bpm, "beats_per_bar": beats_per_bar,
+        "no_separate": no_separate, "shifts": shifts, "overlap": overlap,
+        "segment": segment, "backend": backend,
+        "beat_backend": beat_backend, "beat_checkpoint": beat_checkpoint,
+        "beat_device": beat_device,
+        "stems_dir": str(stems_dir) if stems_dir else None,
+    }
+    prep_path = prep_cache_path(audio_path, stems, prep_params)
+    if use_prep_cache:
+        cached_rep = _load_prep_cache(prep_path)
+        if cached_rep is not None:
+            return cached_rep
 
     sr = 22050
     mix_mono, _ = load_mono(audio_path, sr=sr)
@@ -916,7 +1007,7 @@ def analyze_song(
     except Exception:
         stereo_info = {"channels": 1}
 
-    return {
+    rep = {
         "stereo_guitar": stereo_info,
         "source_file": str(audio_path),
         "duration_sec": round(total_sec, 2),
@@ -929,7 +1020,11 @@ def analyze_song(
         "other_bleed_warning": other_bleed_warning,
         "phrases_4bar": phrases,
         "bars": bars_summary,
+        "prep_cached": False,
     }
+    if use_prep_cache:
+        _save_prep_cache(prep_path, rep)
+    return rep
 
 
 def print_prep_report(rep: dict[str, Any]) -> None:
@@ -1397,7 +1492,10 @@ def main() -> int:
     p_sep = sub.add_parser("separate", help="Isolate guitar/bass/drums/other stems via Demucs (htdemucs_6s) with disk cache")
     p_sep.add_argument("audio", help="Path to source song (.flac, .mp3, .wav, .mp4)")
     p_sep.add_argument("--model", default="htdemucs_6s", help="Demucs model (default: htdemucs_6s)")
-    p_sep.add_argument("--stems", default="all", help="Comma-separated stems to save or 'all'")
+    p_sep.add_argument("--stems", default=DEFAULT_STEMS,
+                       help="Comma-separated stems to save, or 'all' for all 6 "
+                            "(default: guitar,other,bass,drums — same set analyze/pipeline "
+                            "caches, so a cached song is not re-separated)")
     p_sep.add_argument("--device", default="auto", choices=["auto", "cuda", "mps", "cpu"])
     p_sep.add_argument("--segment", type=float, default=None,
                        help="Chunk segment length in seconds (default: model native, 7.8s for htdemucs_6s)")
@@ -1425,6 +1523,8 @@ def main() -> int:
     p_ana.add_argument("--beat-checkpoint", default="small0",
                        help="Beat This! checkpoint: small0 (~8MB, default), final0 (~78MB) or local .ckpt path")
     p_ana.add_argument("--beat-device", default="cpu", help="Beat This! device (cpu/cuda)")
+    p_ana.add_argument("--no-prep-cache", action="store_true",
+                       help="Recompute beat/key/phrase analysis even if a cached prep report exists")
     p_ana.add_argument("-o", "--out", help="Save full JSON report to this path")
     p_ana.add_argument("--json", action="store_true", help="Print JSON instead of text report")
 
@@ -1495,6 +1595,7 @@ def main() -> int:
         beat_backend=args.beat_backend,
         beat_checkpoint=args.beat_checkpoint,
         beat_device=args.beat_device,
+        use_prep_cache=not args.no_prep_cache,
     )
     if args.out:
         out_p = Path(args.out)
