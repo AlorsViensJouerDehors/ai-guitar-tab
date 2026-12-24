@@ -21,6 +21,7 @@ soundfonts/
 *.sf3
 output/
 tmp/
+benchmarks/
 
 # OS & Editor
 .DS_Store
