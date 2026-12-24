@@ -575,6 +575,123 @@ def estimate_beat_grid(
 
 
 
+
+# ----------------------------------------------------------------------------
+# Optional Beat This! backend (CPJKU, ISMIR 2024; code + weights MIT).
+# Lazily imported only when --beat-backend beat-this|auto is requested; the
+# package and its checkpoint are NOT bundled -- the user installs them:
+#   pip install beat-this rotary-embedding-torch   (einops/soxr/tqdm/torch
+#   are already pipeline deps; checkpoint 'small0' ~8MB or 'final0' ~78MB
+#   auto-downloads on first use, or pass a local .ckpt path)
+# Any import/download/runtime failure falls back to the librosa grid above
+# with the reason recorded in grid["beat_backend_fallback"] -- never silent.
+# ----------------------------------------------------------------------------
+
+def grid_from_beats_downbeats(
+    beats: Any,
+    downbeats: Any,
+    beats_per_bar: int = 4,
+) -> dict[str, Any]:
+    """Convert tracked beat/downbeat timestamps to the estimate_beat_grid
+    schema. Pure function (no model import) so it is unit-testable."""
+    beats_arr = np.asarray(sorted(float(b) for b in beats), dtype=np.float64)
+    down_arr = np.asarray(sorted(float(d) for d in downbeats), dtype=np.float64)
+    if len(beats_arr) < 4:
+        raise ValueError(f"Beat tracker returned only {len(beats_arr)} beats")
+    ibis = np.diff(beats_arr)
+    med_ibi = float(np.median(ibis))
+    # Regression slope over inlier beats removes frame quantization, mirroring
+    # the librosa path; beat indices come from rounding against the median IBI.
+    idx = np.rint((beats_arr - beats_arr[0]) / med_ibi)
+    keep = np.ones(len(beats_arr), dtype=bool)
+    for _ in range(2):
+        slope, intercept = np.polyfit(idx[keep], beats_arr[keep], 1)
+        resid = np.abs(beats_arr - (slope * idx + intercept))
+        keep = resid < 0.045
+        if keep.sum() < 4:
+            keep = np.ones(len(beats_arr), dtype=bool)
+            slope, intercept = np.polyfit(idx, beats_arr, 1)
+            break
+    beat_dur = float(slope) if 0.85 * med_ibi <= slope <= 1.15 * med_ibi else med_ibi
+    bpm = round(60.0 / beat_dur, 2)
+    if len(down_arr):
+        anchor = float(down_arr[0])
+    else:
+        anchor = float(beats_arr[0])
+    grid_diffs = np.mod(beats_arr - anchor + 0.5 * beat_dur, beat_dur) - 0.5 * beat_dur
+    jitter_ms = round(float(np.std(grid_diffs) * 1000.0), 1)
+    candidates = []
+    for cand in (bpm, round(bpm / 2.0, 2), round(bpm * 2.0, 2)):
+        if all(abs(cand - prev) > 3.5 for prev in candidates):
+            candidates.append(cand)
+    return {
+        "bpm": bpm,
+        "bpm_rounded": int(round(bpm)),
+        "half_bpm": round(bpm / 2.0, 2),
+        "double_bpm": round(bpm * 2.0, 2),
+        "candidate_bpms": candidates,
+        "beats_per_bar": beats_per_bar,
+        "first_downbeat_sec": round(anchor, 4),
+        "beat_dur_sec": round(beat_dur, 4),
+        "bar_dur_sec": round(beat_dur * beats_per_bar, 4),
+        "tempo_jitter_ms": jitter_ms,
+        "tempo_stability": "rock-steady" if jitter_ms < 25 else (
+            "moderate" if jitter_ms < 55 else "drifting/rubato"),
+        "tracked_beat_count": int(len(beats_arr)),
+        "beat_times": _anchored_beat_times(beats_arr, anchor, beat_dur),
+        "downbeat_times": [round(float(d), 4) for d in down_arr],
+    }
+
+
+def estimate_beat_grid_beat_this(
+    audio_path: Path,
+    beats_per_bar: int = 4,
+    checkpoint: str = "small0",
+    device: str = "cpu",
+) -> dict[str, Any]:
+    """Beat This! grid for a full-mix file. Raises ImportError with install
+    instructions when the optional package is absent."""
+    try:
+        from beat_this.inference import File2Beats
+    except ImportError as exc:
+        raise ImportError(
+            "Beat This! backend requested but 'beat_this' is not installed. "
+            "Install the optional MIT-licensed package (weights are not bundled): "
+            "pip install beat-this rotary-embedding-torch  "
+            f"(checkpoint '{checkpoint}' downloads on first use). "
+            f"Original error: {exc}"
+        ) from exc
+    tracker = File2Beats(checkpoint_path=checkpoint, device=device, dbn=False)
+    beats, downbeats = tracker(str(audio_path))
+    grid = grid_from_beats_downbeats(beats, downbeats, beats_per_bar=beats_per_bar)
+    grid["beat_backend"] = "beat-this"
+    grid["beat_checkpoint"] = checkpoint
+    return grid
+
+
+def select_beat_grid(
+    backend: str,
+    librosa_grid_fn,
+    beat_this_grid_fn,
+) -> dict[str, Any]:
+    """Backend dispatch with loud fallback. backend: librosa|beat-this|auto."""
+    if backend == "librosa":
+        grid = librosa_grid_fn()
+        grid.setdefault("beat_backend", "librosa")
+        return grid
+    if backend not in ("beat-this", "auto"):
+        raise ValueError(f"Unknown beat backend '{backend}'")
+    try:
+        return beat_this_grid_fn()
+    except Exception as exc:  # import, download or runtime failure
+        print(f"[audio_prep] WARNING: Beat This! backend unavailable ({exc}); "
+              "falling back to librosa beat grid.", file=sys.stderr)
+        grid = librosa_grid_fn()
+        grid["beat_backend"] = "librosa"
+        grid["beat_backend_fallback"] = f"beat-this unavailable: {exc}"
+        return grid
+
+
 def energy_mean_db(db_values: list[float]) -> float:
     """Energy-average of dB values: 10*log10(mean(10^(db/10))).
 
@@ -597,6 +714,9 @@ def analyze_song(
     overlap: float = 0.25,
     segment: float | None = None,
     backend: str = "demucs",
+    beat_backend: str = "librosa",
+    beat_checkpoint: str = "small0",
+    beat_device: str = "cpu",
 ) -> dict[str, Any]:
     audio_path = audio_path.resolve()
     if not audio_path.exists():
@@ -637,14 +757,35 @@ def analyze_song(
     rhythm_src = drums_mono[: len(mix_mono)] if (use_pure_drums and drums_mono is not None) else (
         (0.7 * drums_mono[: len(mix_mono)] + 0.3 * mix_mono[: len(drums_mono)]) if drums_mono is not None else mix_mono
     )
-    grid = estimate_beat_grid(rhythm_src, sr=sr, forced_bpm=forced_bpm, beats_per_bar=beats_per_bar, audio_start_ref=guitar_mono)
+    def _librosa_grid() -> dict[str, Any]:
+        return estimate_beat_grid(rhythm_src, sr=sr, forced_bpm=forced_bpm,
+                                  beats_per_bar=beats_per_bar, audio_start_ref=guitar_mono)
+
+    if forced_bpm is not None or beat_backend == "librosa":
+        # A forced BPM is an explicit user override; the model backend would
+        # only fight it, so it is skipped (and that is recorded).
+        grid = _librosa_grid()
+        grid["beat_backend"] = "librosa"
+        if forced_bpm is not None and beat_backend != "librosa":
+            grid["beat_backend_fallback"] = "forced --bpm overrides beat backend"
+    else:
+        # Beat This! is trained on full mixes, not isolated stems.
+        grid = select_beat_grid(
+            beat_backend, _librosa_grid,
+            lambda: estimate_beat_grid_beat_this(
+                audio_path, beats_per_bar=beats_per_bar,
+                checkpoint=beat_checkpoint, device=beat_device))
 
     # Also locate exact guitar first onset for tight bar-1 alignment reference
     g_rms_arr = librosa.feature.rms(y=guitar_mono, frame_length=1024, hop_length=256)[0]
     g_db_arr = 20.0 * np.log10(g_rms_arr + 1e-10)
     g_aud = np.where(g_db_arr > (float(np.percentile(g_db_arr, 95)) - 26.0))[0]
     grid["guitar_start_sec"] = round(float(g_aud[0] * 256 / sr), 4) if len(g_aud) else 0.0
-    grid["bpm_source"] = "drums_active_linear_fit" if use_pure_drums else "mix_linear_fit"
+    grid.setdefault("first_sound_sec", grid["guitar_start_sec"])
+    if grid.get("beat_backend") == "beat-this":
+        grid["bpm_source"] = f"beat_this_{beat_checkpoint}"
+    else:
+        grid["bpm_source"] = "drums_active_linear_fit" if use_pure_drums else "mix_linear_fit"
 
     # Harmonic chroma from guitar + bass
     chroma_g = librosa.feature.chroma_cqt(y=guitar_mono, sr=sr, hop_length=512)
@@ -1277,6 +1418,13 @@ def main() -> int:
     p_ana.add_argument("--shifts", type=int, default=1, help="Demucs shifts (separation cache key includes it)")
     p_ana.add_argument("--overlap", type=float, default=0.25, help="Demucs overlap (separation cache key includes it)")
     p_ana.add_argument("--segment", type=float, default=None, help="Demucs segment seconds (default: model native)")
+    p_ana.add_argument("--beat-backend", default="librosa", choices=["librosa", "beat-this", "auto"],
+                       help="Beat/downbeat tracker: librosa (default), optional Beat This! "
+                            "(pip install beat-this rotary-embedding-torch; MIT, weights not bundled), "
+                            "or auto (Beat This! with librosa fallback)")
+    p_ana.add_argument("--beat-checkpoint", default="small0",
+                       help="Beat This! checkpoint: small0 (~8MB, default), final0 (~78MB) or local .ckpt path")
+    p_ana.add_argument("--beat-device", default="cpu", help="Beat This! device (cpu/cuda)")
     p_ana.add_argument("-o", "--out", help="Save full JSON report to this path")
     p_ana.add_argument("--json", action="store_true", help="Print JSON instead of text report")
 
@@ -1344,6 +1492,9 @@ def main() -> int:
         shifts=args.shifts,
         overlap=args.overlap,
         segment=args.segment,
+        beat_backend=args.beat_backend,
+        beat_checkpoint=args.beat_checkpoint,
+        beat_device=args.beat_device,
     )
     if args.out:
         out_p = Path(args.out)
