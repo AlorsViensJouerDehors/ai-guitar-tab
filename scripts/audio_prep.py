@@ -851,42 +851,102 @@ def _parse_bar_list(spec: str) -> list[int]:
 
 
 HARMONIC_PROFILES = {
-    # (semitone offset, weight) per harmonic; distorted guitar has much
-    # stronger odd harmonics than clean.
+    # (semitone offset, weight) per harmonic. Experiments on 《如常》 showed
+    # the profile acts as spectral smoothing/regularisation, not timbre
+    # matching: the 1/k "geom" decay beat clean/distorted as a default, and
+    # the literal "distorted" profile did not help distorted sections.
+    "geom": [(s, 1.0 / (i + 1)) for i, s in enumerate([0, 12, 19, 24, 28, 31, 34, 36])],
     "clean": [(0, 1.0), (12, 0.72), (19, 0.42), (24, 0.28)],
     "distorted": [(0, 1.0), (12, 0.85), (19, 0.68), (24, 0.52), (28, 0.38), (31, 0.26)],
 }
 
+# Chord-quality complexity prior: extended qualities must earn their extra
+# notes with extra spectral evidence, otherwise wide templates (m11 etc.)
+# steal cosine-similarity mass from plain triads. Core qualities are exempt.
+CORE_QUALITIES = {"5", "maj", "min"}
+_HEAVY_EXTENDED_QUALITIES = {"m11", "7sus4"}
+
+
+def quality_prior_factor(quality: str, lam: float = 0.1) -> float:
+    """Multiplicative prior for a chord quality (lam~0.1 calibrated)."""
+    if quality in CORE_QUALITIES or quality.startswith("custom") or lam <= 0:
+        return 1.0
+    if quality in _HEAVY_EXTENDED_QUALITIES:
+        return max(0.0, 1.0 - 1.6 * lam)
+    return max(0.0, 1.0 - lam)
+
+
+def bass_pc_energy(b_avg: np.ndarray, fmin_midi: int = 28) -> np.ndarray:
+    """Pitch-class energy from a bass CQT whose lowest bin is ``fmin_midi``.
+
+    The bass CQT starts at E1 (MIDI 28, pc=4); bin i is pc (fmin_midi+i)%12.
+    Aggregating b_avg[pc::12] without that offset shifts every root by
+    +4 semitones (measured root accuracy 2% vs 50% corrected).
+    """
+    pc_energy = np.zeros(12, dtype=np.float64)
+    for i, val in enumerate(np.asarray(b_avg, dtype=np.float64)):
+        pc_energy[(fmin_midi + i) % 12] += val
+    return pc_energy
+
+
+def probe_confidence(margin: float, raw_score_pct: float) -> str:
+    """Three-tier confidence from the deduped top1-top2 margin.
+
+    Calibrated on 《如常》: margin<1 was right <7% of the time, 1-4 means
+    "report the candidate set", >=4 with raw score>=55 was ~79% exact.
+    """
+    if margin < 1.0:
+        return "undecidable"
+    if margin >= 4.0 and raw_score_pct >= 55.0:
+        return "trustworthy"
+    return "candidate_set"
+
+
+_TEMPLATE_CACHE: dict[tuple, np.ndarray] = {}
+
 
 def _harmonic_template_48(midis: list[int], fmin_midi: int = 40, n_bins: int = 48,
-                          profile: str = "clean") -> np.ndarray:
-    """Build idealized guitar harmonic spectrum template across 48 semitones."""
+                          profile: str = "geom") -> np.ndarray:
+    """Build idealized guitar harmonic spectrum template across 48 semitones
+    (cached: scoring a whole bank per bar otherwise rebuilds ~600 templates)."""
+    key = (tuple(midis), fmin_midi, n_bins, profile)
+    cached = _TEMPLATE_CACHE.get(key)
+    if cached is not None:
+        return cached
     vec = np.zeros(n_bins, dtype=np.float64)
     for m in midis:
-        for h_semi, w in HARMONIC_PROFILES.get(profile, HARMONIC_PROFILES["clean"]):
+        for h_semi, w in HARMONIC_PROFILES.get(profile, HARMONIC_PROFILES["geom"]):
             idx = (m + h_semi) - fmin_midi
             if 0 <= idx < n_bins:
                 vec[idx] += w
     norm = np.linalg.norm(vec)
-    return vec / norm if norm > 1e-9 else vec
+    vec = vec / norm if norm > 1e-9 else vec
+    _TEMPLATE_CACHE[key] = vec
+    return vec
 
 
-def _build_exact_octave_chord_bank(root_filter: str | None = None) -> list[tuple[str, list[int]]]:
+def _build_exact_octave_chord_bank(root_filter: str | None = None,
+                                   bank: str = "full") -> list[dict[str, Any]]:
     """Generate exact-octave GUITAR voicing templates: CAGED open shapes,
     E/A-shape barres, power chords and drop-2 voicings (not piano close
-    position). Intervals are relative to the root, low register."""
+    position). Intervals are relative to the root, low register.
+
+    ``bank="core"`` keeps only maj/min/5 (best exact rate on triad-heavy
+    songs); ``bank="full"`` (default) keeps extended qualities, which are
+    held in check by the quality-complexity prior at scoring time. Each
+    entry carries an explicit ``root_pc``/``quality`` so scoring never has
+    to guess the root from the lowest note (wrong for inversions).
+    Note: maj/min have no drop2 shape here -- [0,11,16,19]/[0,10,15,19]
+    are maj7/m7 voicings and live under those qualities only.
+    """
     # quality -> list of (shape_name, intervals_from_root)
     qualities: dict[str, list[tuple[str, list[int]]]] = {
         "5": [("power", [0, 7, 12]), ("power+oct", [0, 7, 12, 19])],
-        "maj": [("open/CAGED", [0, 7, 12, 16, 19, 24]),
-                ("E-barre", [0, 7, 12, 16, 19, 24]),
+        "maj": [("open/E-barre", [0, 7, 12, 16, 19, 24]),
                 ("A-barre", [0, 7, 12, 16, 19]),
-                ("drop2", [0, 11, 16, 19]),
                 ("triad", [0, 4, 7, 12])],
-        "min": [("open/CAGED", [0, 7, 12, 15, 19, 24]),
-                ("E-barre", [0, 7, 12, 15, 19, 24]),
+        "min": [("open/E-barre", [0, 7, 12, 15, 19, 24]),
                 ("A-barre", [0, 7, 12, 15, 19]),
-                ("drop2", [0, 10, 15, 19]),
                 ("triad", [0, 3, 7, 12])],
         "7": [("E-barre", [0, 7, 10, 16, 19, 24]), ("A-barre", [0, 7, 10, 16, 19]),
               ("drop2", [0, 10, 16, 19])],
@@ -910,7 +970,9 @@ def _build_exact_octave_chord_bank(root_filter: str | None = None) -> list[tuple
             if tok in NOTE_NAMES:
                 roots_allowed.add(NOTE_NAMES.index(tok))
 
-    bank: list[tuple[str, list[int]]] = []
+    if bank == "core":
+        qualities = {q: s for q, s in qualities.items() if q in CORE_QUALITIES}
+    entries: list[dict[str, Any]] = []
     for r_pc in range(12):
         if roots_allowed is not None and r_pc not in roots_allowed:
             continue
@@ -925,9 +987,63 @@ def _build_exact_octave_chord_bank(root_filter: str | None = None) -> list[tuple
                     if midis in seen:
                         continue
                     seen.add(midis)
-                    bank.append((f"{r_name}{q_name} {shape_name} ({reg}, root={librosa.midi_to_note(root)})",
-                                 list(midis)))
-    return bank
+                    entries.append({
+                        "label": f"{r_name}{q_name} {shape_name} ({reg}, root={NOTE_NAMES[root % 12]}{root // 12 - 1})",
+                        "chord": f"{r_name}{q_name}",
+                        "root_pc": r_pc,
+                        "quality": q_name,
+                        "midis": list(midis),
+                    })
+    return entries
+
+
+def score_chord_bank(avg_spec: np.ndarray, entries: list[dict[str, Any]],
+                     profile: str = "geom",
+                     bass_dist: np.ndarray | None = None,
+                     bass_weight: float = 0.2,
+                     quality_lambda: float = 0.1) -> list[dict[str, Any]]:
+    """Score voicing templates against a mean 48-bin spectrum.
+
+    Applies the quality-complexity prior and, when ``bass_dist`` (12-dim,
+    max-normalised pitch-class distribution from the bass stem) is given,
+    a soft root prior ``score *= 1 + bass_weight * bass_dist[root_pc]``
+    (w=0.2 calibrated; a hard argmax prior over-shoots). Results are
+    deduplicated by (root_pc, quality), keeping the best voicing, so the
+    top list / margin are meaningful. ``raw_score_pct`` is the unadjusted
+    cosine x100 used for confidence gating.
+    """
+    avg_norm = avg_spec / (np.linalg.norm(avg_spec) + 1e-9)
+    if not entries:
+        return []
+    matrix = np.stack([_harmonic_template_48(e["midis"], profile=profile)
+                       for e in entries])
+    raw_scores = (matrix @ avg_norm) * 100.0
+    factors = np.array([quality_prior_factor(e["quality"], quality_lambda)
+                        for e in entries])
+    if bass_dist is not None and bass_weight > 0:
+        factors = factors * (1.0 + bass_weight
+                             * np.asarray(bass_dist, dtype=np.float64)[
+                                 [e["root_pc"] for e in entries]])
+    scores = raw_scores * factors
+    best: dict[tuple[int, str], dict[str, Any]] = {}
+    for entry, raw, score in zip(entries, raw_scores, scores):
+        key = (entry["root_pc"], entry["quality"])
+        if key not in best or score > best[key]["_score"]:
+            best[key] = {
+                "chord": entry["chord"],
+                "voicing": entry["label"],
+                "root_pc": entry["root_pc"],
+                "quality": entry["quality"],
+                "midis": entry["midis"],
+                "score_pct": round(float(score), 1),
+                "raw_score_pct": round(float(raw), 1),
+                "_score": float(score),
+            }
+    ranked = sorted(best.values(), key=lambda x: x["_score"], reverse=True)
+    for cand in ranked:
+        del cand["_score"]
+        cand["notes"] = [f"{NOTE_NAMES[m % 12]}{m // 12 - 1}" for m in cand["midis"]]
+    return ranked
 
 
 def cmd_chord_probe(args: argparse.Namespace) -> int:
@@ -951,7 +1067,7 @@ def cmd_chord_probe(args: argparse.Namespace) -> int:
 
     hop = 256
     C = np.abs(librosa.cqt(y=y, sr=sr, hop_length=hop, fmin=librosa.note_to_hz("E2"), n_bins=48, bins_per_octave=12))
-    note_names_48 = [librosa.midi_to_note(40 + i) for i in range(48)]
+    note_names_48 = [f"{NOTE_NAMES[(40 + i) % 12]}{(40 + i) // 12 - 1}" for i in range(48)]
 
     beat_times = None
     if getattr(args, "beat_times", None):
@@ -979,7 +1095,6 @@ def cmd_chord_probe(args: argparse.Namespace) -> int:
         raise ValueError("Selected bars are out of audio bounds; check --bar1-offset and --bpm.")
 
     avg_spec = np.mean(bar_vecs, axis=0)
-    avg_norm = avg_spec / (np.linalg.norm(avg_spec) + 1e-9)
 
     # Top individual MIDI pitches present
     top_idx = np.argsort(avg_spec)[::-1][:10]
@@ -988,19 +1103,25 @@ def cmd_chord_probe(args: argparse.Namespace) -> int:
         for i in top_idx if avg_spec[i] >= float(np.max(avg_spec)) * 0.25
     ]
 
-    bank = _build_exact_octave_chord_bank(root_filter=args.roots)
+    bank_name = getattr(args, "bank", "full")
+    bank = _build_exact_octave_chord_bank(root_filter=args.roots, bank=bank_name)
     # Optional custom voicing candidates: e.g. "Asus4_custom:45,50,52,57;Gadd9_hi:55,62,69"
     if args.custom:
-        for item in args.custom.split(";"):
+        for idx, item in enumerate(args.custom.split(";")):
             item = item.strip()
             if ":" in item:
                 lbl, mstr = item.split(":", 1)
                 ms = [int(x.strip()) for x in mstr.split(",") if x.strip()]
-                bank.append((f"[custom] {lbl.strip()}", ms))
+                if ms:
+                    bank.append({"label": f"[custom] {lbl.strip()}",
+                                 "chord": lbl.strip(), "root_pc": ms[0] % 12,
+                                 # unique quality key so customs never dedupe away
+                                 "quality": f"custom{idx}", "midis": ms})
 
-    # Optional bass-root prior: lock root from bass.wav pitch-class energy,
-    # then judge quality (3rd/7th/sus) on the guitar stem.
+    # Optional bass-root prior: soft pitch-class distribution from bass.wav
+    # (bass often plays fifths/pedals, so a hard argmax lock over-shoots).
     bass_root_pc = None
+    bass_dist = None
     if getattr(args, "bass_audio", None):
         yb, _ = load_mono(Path(args.bass_audio), sr=sr)
         Cb = np.abs(librosa.cqt(y=yb, sr=sr, hop_length=hop, fmin=librosa.note_to_hz("E1"),
@@ -1015,18 +1136,21 @@ def cmd_chord_probe(args: argparse.Namespace) -> int:
                 b_vecs.append(np.mean(Cb[:, f0b:f1b], axis=1))
         if b_vecs:
             b_avg = np.mean(b_vecs, axis=0)
-            pc_energy = np.array([np.sum(b_avg[pc::12]) for pc in range(12)])
+            # Bass CQT fmin=E1 (MIDI 28): bin i is pc (28+i)%12, not i%12.
+            pc_energy = bass_pc_energy(b_avg, fmin_midi=28)
             bass_root_pc = int(np.argmax(pc_energy))
+            bass_dist = pc_energy / (float(np.max(pc_energy)) + 1e-9)
 
-    scored = []
-    for lbl, ms in bank:
-        tmpl = _harmonic_template_48(ms, profile=getattr(args, "harmonic_profile", "clean"))
-        sim = float(np.dot(avg_norm, tmpl)) * 100.0
-        if bass_root_pc is not None:
-            sim *= 1.15 if (ms[0] % 12) == bass_root_pc else 0.92
-        scored.append({"chord": lbl, "midis": ms, "notes": [librosa.midi_to_note(m) for m in ms], "score_pct": round(sim, 1)})
-    scored.sort(key=lambda x: x["score_pct"], reverse=True)
+    profile = getattr(args, "harmonic_profile", "geom")
+    bass_weight = float(getattr(args, "bass_weight", 0.2))
+    quality_lambda = float(getattr(args, "quality_lambda", 0.1))
+    scored = score_chord_bank(avg_spec, bank, profile=profile,
+                              bass_dist=bass_dist, bass_weight=bass_weight,
+                              quality_lambda=quality_lambda)
     top_k = scored[: int(args.top)]
+    margin = round(top_k[0]["score_pct"] - top_k[1]["score_pct"], 1) if len(top_k) >= 2 else None
+    confidence = (probe_confidence(margin, top_k[0]["raw_score_pct"])
+                  if margin is not None and top_k else "undecidable")
 
     result = {
         "audio": str(src),
@@ -1036,8 +1160,15 @@ def cmd_chord_probe(args: argparse.Namespace) -> int:
         "bar1_offset_sec": t0,
         "top_pitches": top_pitches,
         "top_chords": top_k,
+        "margin": margin,
+        "confidence": confidence,
         "bass_root_pc": bass_root_pc,
-        "harmonic_profile": getattr(args, "harmonic_profile", "clean"),
+        "bass_pc_distribution": ([round(float(x), 3) for x in bass_dist]
+                                 if bass_dist is not None else None),
+        "bass_weight": bass_weight if bass_dist is not None else None,
+        "bank": bank_name,
+        "quality_lambda": quality_lambda,
+        "harmonic_profile": profile,
     }
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -1045,9 +1176,12 @@ def cmd_chord_probe(args: argparse.Namespace) -> int:
         print(f"=== Exact-Octave Chord Probe: {src.name} | Bars {bars} (beats {b_from}-{b_to} @ {bpm} BPM) ===")
         p_str = "  ".join(f"{p['note']}({p['midi']}):{p['amp']}" for p in top_pitches[:8])
         print(f"  Strongest Pitches : {p_str}")
-        print("  Top Exact-Octave Voicing Matches:")
+        print(f"  Margin (deduped top1-top2): {margin} -> confidence: {confidence}"
+              + ("  [margin<1: do not trust top1; widen window / pool bars / check bass root]"
+                 if confidence == "undecidable" else ""))
+        print("  Top Chords (deduped by root+quality, best voicing shown):")
         for r in top_k:
-            print(f"    {r['score_pct']:>5.1f}% | {r['chord']:<30s} | {r['notes']}")
+            print(f"    {r['score_pct']:>5.1f}% (raw {r['raw_score_pct']:>5.1f}) | {r['voicing']:<38s} | {r['notes']}")
     return 0
 
 
@@ -1097,9 +1231,15 @@ def main() -> int:
     p_prb.add_argument("--roots", help="Optional comma-separated root filter, e.g. 'A,D,G'")
     p_prb.add_argument("--custom", help="Optional custom MIDI voicings 'Name:m1,m2,m3;Name2:...'")
     p_prb.add_argument("--top", type=int, default=10, help="Number of top candidates to print (default: 10)")
-    p_prb.add_argument("--harmonic-profile", choices=["clean", "distorted"], default="clean",
-                       help="Harmonic template profile (distorted = stronger odd harmonics)")
-    p_prb.add_argument("--bass-audio", help="Optional bass.wav for root-note prior")
+    p_prb.add_argument("--harmonic-profile", choices=["geom", "clean", "distorted"], default="geom",
+                       help="Harmonic template profile (default geom = 1/k decay; acts as spectral regularisation)")
+    p_prb.add_argument("--bank", choices=["full", "core"], default="full",
+                       help="Template bank: full (extended qualities + complexity prior) or core (maj/min/5 only)")
+    p_prb.add_argument("--quality-lambda", type=float, default=0.1,
+                       help="Extended-quality complexity prior strength (default 0.1; 0 disables)")
+    p_prb.add_argument("--bass-audio", help="Optional bass.wav for soft root-note prior")
+    p_prb.add_argument("--bass-weight", type=float, default=0.2,
+                       help="Soft bass root prior weight (default 0.2; 0 disables)")
     p_prb.add_argument("--beat-times", help="JSON list or prep.json with beat_times for dynamic slicing")
     p_prb.add_argument("--json", action="store_true")
 
