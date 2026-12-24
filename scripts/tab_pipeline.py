@@ -57,7 +57,7 @@ def main() -> int:
     parser.add_argument("--f0", action="store_true", help="Run monophonic F0 tracker (SwiftF0 default) and fuse into draft")
     parser.add_argument("--f0-engine", default="auto", choices=["auto", "swiftf0", "crepe"])
     parser.add_argument("--crepe", action="store_true", help="Legacy alias for --f0")
-    parser.add_argument("--crepe-model", default="full", choices=["tiny", "small", "medium", "large", "full"])
+    parser.add_argument("--crepe-model", default="full", choices=["tiny", "full"])
     parser.add_argument("--engine", default="basic-pitch", choices=["basic-pitch", "muscriptor", "external"])
     parser.add_argument("--channel", default="auto",
                         choices=["mono", "left", "right", "mid", "side", "both", "auto"],

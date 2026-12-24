@@ -239,6 +239,9 @@ def analyze_lead_with_torchcrepe(
     model: str = "full",
 ) -> dict[str, Any]:
     """Run CUDA TorchCREPE monophonic pitch tracker for high-precision solo / melody / bend inspection."""
+    if model not in ("tiny", "full"):
+        raise ValueError(f"TorchCREPE model must be 'tiny' or 'full', got {model!r} "
+                         "(torchcrepe ships no small/medium/large)")
     import torch
     import torchcrepe
 
@@ -723,8 +726,9 @@ def main() -> int:
                         help="F0 engine: auto = SwiftF0 if installed else TorchCREPE (default auto)")
     parser.add_argument("--crepe", action="store_true",
                         help="Legacy alias for --f0 (engine still chosen by --f0-engine)")
-    parser.add_argument("--crepe-model", default="full", choices=["tiny", "small", "medium", "large", "full"],
-                        help="TorchCREPE model size (default full; tiny is fastest/lowest accuracy)")
+    parser.add_argument("--crepe-model", default="full", choices=["tiny", "full"],
+                        help="TorchCREPE model size: tiny|full only (torchcrepe has no small/medium/large; "
+                             "full is ~20x tiny on CPU, ~6x realtime — prefer tiny/swift-f0, full for solo segments)")
     parser.add_argument("--engine", default="basic-pitch", choices=["basic-pitch", "muscriptor", "external"],
                         help="Transcription backend (muscriptor/external are user-installed, no bundled weights/code)")
     parser.add_argument("--channel", default="mono",

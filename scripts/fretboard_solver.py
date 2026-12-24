@@ -459,18 +459,34 @@ def revoice_tab_json(
         max_fret=max_fret,
     )
 
+    # Snapshot pitch->flags per unique beat BEFORE any write-back.
+    # Arrangement repeat>=2 expands the same beat dict several times;
+    # reading flags lazily during write-back meant the second pass saw
+    # notes already rewritten in the new tuning, computed their pitch
+    # with the OLD tuning, found no flag, and silently dropped pm/h/b1
+    # articulations (pitch stayed correct, flags vanished).
+    flags_snapshot: dict[int, dict[int, Any]] = {}
+    for b in beat_refs:
+        if id(b) in flags_snapshot:
+            continue
+        pitch_to_flags: dict[int, Any] = {}
+        for n in b.get("n", b.get("notes", [])):
+            if isinstance(n, list) and len(n) >= 3 and isinstance(n[1], int):
+                s_, f_ = int(n[0]), int(n[1])
+                if 1 <= s_ <= len(old_open):
+                    pitch_to_flags[old_open[s_ - 1] + f_] = n[2]
+            elif isinstance(n, dict) and isinstance(n.get("fret"), int) and n.get("flags"):
+                s_, f_ = int(n["string"]), int(n["fret"])
+                if 1 <= s_ <= len(old_open):
+                    pitch_to_flags[old_open[s_ - 1] + f_] = n["flags"]
+        flags_snapshot[id(b)] = pitch_to_flags
+
     track["tuning"] = new_tuning
     track["capo"] = new_capo
     for b, new_sf in zip(beat_refs, solved):
         if not new_sf:
             continue
-        raw_notes = b.get("n", b.get("notes", []))
-        pitch_to_flags: dict[int, Any] = {}
-        for n in raw_notes:
-            if isinstance(n, list) and len(n) >= 3 and isinstance(n[1], int):
-                s_, f_ = int(n[0]), int(n[1])
-                if 1 <= s_ <= len(old_open):
-                    pitch_to_flags[old_open[s_ - 1] + f_] = n[2]
+        pitch_to_flags = flags_snapshot.get(id(b), {})
         rebuilt = []
         for s_, f_ in new_sf:
             p_ = new_open[s_ - 1] + f_
