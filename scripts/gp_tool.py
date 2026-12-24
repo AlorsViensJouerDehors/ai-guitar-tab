@@ -1461,6 +1461,77 @@ def _add_simple_reverb(y, sr: int, mix: float = 0.18, decay_sec: float = 0.28):
     return ((1.0 - mix) * y + mix * wet).astype(np.float32)
 
 
+
+def onset_peak_f1(env_ref, env_syn, tol_frames: int = 3) -> dict[str, Any]:
+    """Onset-envelope peak F1 (precision/recall) between ref and synth.
+
+    Complements onset correlation: dropping 30% of strums barely moves
+    chroma (-1.2) but onset recall collapses; extra fake strums show up
+    in precision. Tolerance +-3 frames (~70ms at hop 512/22050).
+    """
+    from scipy.signal import find_peaks
+
+    def peaks(env):
+        env = np.asarray(env, dtype=np.float64)
+        if len(env) < 5 or np.std(env) < 1e-9:
+            return np.array([], dtype=int)
+        pk, _ = find_peaks(env, distance=4,
+                           prominence=max(0.15 * float(np.std(env)), 1e-6))
+        return pk[env[pk] > np.mean(env) + 0.3 * np.std(env)]
+
+    pr, ps = peaks(env_ref), peaks(env_syn)
+    used: set[int] = set()
+    tp = 0
+    for q in ps:
+        cand = [int(r) for r in pr
+                if abs(int(r) - int(q)) <= tol_frames and int(r) not in used]
+        if cand:
+            used.add(min(cand, key=lambda r: abs(r - int(q))))
+            tp += 1
+    prec = tp / max(1, len(ps))
+    rec = tp / max(1, len(pr))
+    return {"f1": round(2 * prec * rec / max(1e-9, prec + rec), 3),
+            "precision": round(prec, 3), "recall": round(rec, 3),
+            "ref_peaks": int(len(pr)), "syn_peaks": int(len(ps))}
+
+
+def roll_f1(cqt_ref, cqt_syn, loud_mask=None) -> dict[str, Any]:
+    """CQT piano-roll frame F1: bins above 0.30x frame max count active.
+
+    More pitch-sensitive than chroma (20% wrong pitches: rollF1 -11%
+    relative vs chroma -6.5%); use as a relative/auxiliary metric, its
+    absolute value is timbre-dependent (~0.61 on a good tab).
+    """
+    qr = np.asarray(cqt_ref, dtype=np.float64)
+    qs = np.asarray(cqt_syn, dtype=np.float64)
+    nf = min(qr.shape[1], qs.shape[1])
+    qr, qs = qr[:, :nf], qs[:, :nf]
+    if loud_mask is None:
+        loud = np.ones(nf, dtype=bool)
+    else:
+        loud = np.asarray(loud_mask, dtype=bool)[:nf]
+    if not loud.any():
+        return {"f1": 0.0, "precision": 0.0, "recall": 0.0}
+    ar = (qr > 0.30 * (np.max(qr, axis=0, keepdims=True) + 1e-9)) & loud[None, :]
+    as_ = (qs > 0.30 * (np.max(qs, axis=0, keepdims=True) + 1e-9)) & loud[None, :]
+    tp = int(np.sum(ar & as_)); fp = int(np.sum(as_ & ~ar)); fn = int(np.sum(ar & ~as_))
+    prec = tp / max(1, tp + fp); rec = tp / max(1, tp + fn)
+    return {"f1": round(2 * prec * rec / max(1e-9, prec + rec), 3),
+            "precision": round(prec, 3), "recall": round(rec, 3)}
+
+
+def lag_warning(lag_ms: float, warped: bool = False) -> str | None:
+    """Auto-align absorbs a global rhythm shift (a half-beat error scored
+    *higher*); the fitted lag is the only tell. Normal tabs fit within
+    ~50ms; |lag|>100ms suggests a global offset / pickup-anchor error.
+    Beat-times warp mode has different lag semantics: no warning there."""
+    if warped or abs(lag_ms) <= 100.0:
+        return None
+    return (f"Auto-align lag {lag_ms:+.0f}ms exceeds 100ms: possible global "
+            "rhythm shift or wrong downbeat/pickup anchor (scores above "
+            "are lag-compensated; check onset_corr_zerolag).")
+
+
 def cmd_verify(args: argparse.Namespace) -> int:
     """Compare synthesized GP5 track against reference guitar.wav (Chroma + 48-bin Octave-CQT + Onset + Stereo A/B WAV)."""
     _require_dsp()
@@ -1538,6 +1609,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
     env_ref = env_ref[:min_f]
     env_syn = env_syn[:min_f]
 
+    env_ref0, env_syn0 = env_ref.copy(), env_syn.copy()
     best_lag_frames = 0
     if args.auto_align:
         max_lag = int(0.35 * fps)
@@ -1676,6 +1748,30 @@ def cmd_verify(args: argparse.Namespace) -> int:
     avg_oct_cqt = _wavg("octave_cqt_pct")
     avg_shift_st = _wavg("pitch_shift_st")
     avg_onset = round(float(np.average([b["onset_corr"] for b in scored_bars], weights=weights)), 3) if scored_bars else 0.0
+    # Active-only scores reported alongside the all-scored mean: missing/
+    # extra bars score 0 and otherwise hide inside the energy-weighted
+    # average, mixing "how much is missing" with "how good is the rest".
+    active_bars = [b for b in bar_scores if b["category"] == "active"]
+    missing_bars = [b["bar"] for b in bar_scores if b["category"] == "missing_notes"]
+    extra_bars = [b["bar"] for b in bar_scores if b["category"] == "extra_notes"]
+
+    def _wavg_active(key):
+        if not active_bars:
+            return None
+        w = np.array([max(b["ref_rms"], b["syn_rms"]) for b in active_bars], dtype=float)
+        return round(float(np.average([b[key] for b in active_bars], weights=w)), 1)
+
+    # Auxiliary metrics over the whole clip (post-alignment envs/CQT).
+    frame_rms_ref = np.array([_bar_rms(ref, i * hop / sr, (i + 1) * hop / sr)
+                              for i in range(nf)])
+    onset_f1 = onset_peak_f1(env_ref, env_syn)
+    roll = roll_f1(cqt_ref, cqt_syn, loud_mask=frame_rms_ref > ref_thresh)
+    m0 = min(len(env_ref0), len(env_syn0))
+    onset_corr_zerolag = (round(float(np.corrcoef(env_ref0[:m0], env_syn0[:m0])[0, 1]), 3)
+                          if m0 > 10 and np.std(env_ref0[:m0]) > 1e-6
+                          and np.std(env_syn0[:m0]) > 1e-6 else 0.0)
+    auto_lag_ms = round(best_lag_frames * hop * 1000.0 / sr, 1)
+    lag_warn = lag_warning(auto_lag_ms, warped=bool(beat_times))
     worst = sorted(scored_bars, key=lambda x: (x["octave_cqt_pct"] * 0.6 + x["chroma_pct"] * 0.4))[:5]
 
     octave_warning = None
@@ -1686,9 +1782,11 @@ def cmd_verify(args: argparse.Namespace) -> int:
             f"(centroid shift {avg_shift_st:+.1f} st -> tab sounds {direction})!"
         )
     tuning_shift_warning = None
-    if scored_bars and abs(avg_shift_st) > 1.0 and not octave_warning:
+    if scored_bars and abs(avg_shift_st) >= 0.8 and not octave_warning:
+        # >=0.8, not >1.0: a clean +1 semitone tuning error fits shift
+        # exactly +1.0 and slipped past the old strict threshold.
         tuning_shift_warning = (
-            f"Mean pitch shift {avg_shift_st:+.1f} st exceeds 1 semitone (reported, NOT compensated): "
+            f"Mean pitch shift {avg_shift_st:+.1f} st (reported, NOT compensated): "
             "check tab tuning / capo / reference tuning."
         )
 
@@ -1727,6 +1825,14 @@ def cmd_verify(args: argparse.Namespace) -> int:
         "silent_excluded_bars": silent_bars,
         "scored_bar_count": len(scored_bars),
         "overall_onset_corr": avg_onset,
+        "onset_corr_zerolag": onset_corr_zerolag,
+        "onset_f1": onset_f1,
+        "roll_f1": roll,
+        "lag_warning": lag_warn,
+        "active_only_chroma_pct": _wavg_active("chroma_pct"),
+        "active_only_octave_cqt_pct": _wavg_active("octave_cqt_pct"),
+        "missing_bars": missing_bars,
+        "extra_bars": extra_bars,
         "worst_bars": worst,
         "per_bar": bar_scores,
         "ab_preview": ab_info,
@@ -1740,6 +1846,14 @@ def cmd_verify(args: argparse.Namespace) -> int:
             f"  Pitch/Chroma   : {avg_chroma}%  |  Octave-CQT (48-bin): {avg_oct_cqt}% "
             f"(shift {avg_shift_st:+.1f} st)  |  Onset Corr: {avg_onset}"
         )
+        print(f"  Onset F1       : {onset_f1['f1']} (P {onset_f1['precision']} / R {onset_f1['recall']}, "
+              f"peaks ref {onset_f1['ref_peaks']} syn {onset_f1['syn_peaks']}) | "
+              f"Roll F1: {roll['f1']} (P {roll['precision']} / R {roll['recall']}) | "
+              f"OnsetCorr zero-lag: {onset_corr_zerolag}")
+        print(f"  Active-only    : Chroma={report['active_only_chroma_pct']}% OctCQT={report['active_only_octave_cqt_pct']}% "
+              f"({len(active_bars)} active bars; missing {missing_bars}, extra {extra_bars})")
+        if lag_warn:
+            print(f"  [!] LAG WARNING: {lag_warn}")
         if octave_warning:
             print(f"  [!] OCTAVE WARNING: {octave_warning}")
         if tuning_shift_warning:

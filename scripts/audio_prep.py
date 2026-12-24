@@ -529,6 +529,19 @@ def estimate_beat_grid(
     }
 
 
+
+def energy_mean_db(db_values: list[float]) -> float:
+    """Energy-average of dB values: 10*log10(mean(10^(db/10))).
+
+    Arithmetic dB averaging mislabels phrases SILENT: [-60,-60,-60,-20]
+    averages to -50 (silent) while the energy mean is -26 (one loud bar
+    is real content, e.g. a pickup/gradual entry)."""
+    vals = [float(v) for v in db_values if v is not None]
+    if not vals:
+        return -80.0
+    return round(float(10.0 * np.log10(np.mean(10.0 ** (np.array(vals) / 10.0)))), 1)
+
+
 def analyze_song(
     audio_path: Path,
     stems_dir: Path | None = None,
@@ -664,9 +677,9 @@ def analyze_song(
         norm = np.linalg.norm(vec)
         vec = vec / norm if norm > 1e-6 else vec
         phrase_vecs.append(vec)
-        avg_g = round(float(np.mean([b["guitar_db"] for b in p_bars])), 1)
-        avg_o = round(float(np.mean([b["other_db"] for b in p_bars])), 1) if p_bars[0]["other_db"] is not None else None
-        avg_d = round(float(np.mean([b["drums_db"] for b in p_bars])), 1) if p_bars[0]["drums_db"] is not None else None
+        avg_g = energy_mean_db([b["guitar_db"] for b in p_bars])
+        avg_o = energy_mean_db([b["other_db"] for b in p_bars]) if p_bars[0]["other_db"] is not None else None
+        avg_d = energy_mean_db([b["drums_db"] for b in p_bars]) if p_bars[0]["drums_db"] is not None else None
         phrases.append({
             "bars": f"{p_bars[0]['bar']}-{p_bars[-1]['bar']}",
             "time": f"{fmt_mmss(p_bars[0]['start_sec'])}-{fmt_mmss(p_bars[-1]['end_sec'])}",
