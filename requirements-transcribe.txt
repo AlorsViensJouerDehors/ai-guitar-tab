@@ -1,0 +1,5 @@
+# Polyphonic guitar/bass pitch radar (Basic Pitch, ONNX backend).
+# The [onnx] extra matters: bare `basic-pitch` can pull TensorFlow
+# on some platforms. Python 3.10-3.12.
+basic-pitch[onnx]>=0.3.0
+onnxruntime>=1.17.0

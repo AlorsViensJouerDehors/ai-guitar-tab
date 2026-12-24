@@ -1,0 +1,5 @@
+# 6-stem source separation (Demucs htdemucs_6s: guitar/bass/drums/
+# other/vocals/piano). torchaudio is NOT used by any script and is
+# deliberately absent.
+torch>=2.1.0
+demucs>=4.0.1

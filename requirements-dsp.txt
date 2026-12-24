@@ -1,0 +1,8 @@
+# DSP chain: analyze / chord-probe / listen / verify / render.
+# (librosa pulls numba/llvmlite/scipy/sklearn — this is the bulk of
+# the install size after torch.)
+#   pip install -r requirements-core.txt -r requirements-dsp.txt
+numpy>=1.24.0
+scipy>=1.10.0
+soundfile>=0.12.1
+librosa>=0.10.1

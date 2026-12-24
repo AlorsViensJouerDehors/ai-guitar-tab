@@ -79,7 +79,9 @@ python -m venv .venv
 # macOS / Linux:
 # source .venv/bin/activate
 
-pip install -r requirements.txt
+pip install -r requirements.txt   # 完整流水线
+# 最小模式（仅改谱/编译/校验，约 0.5MB）：
+# pip install -r requirements-core.txt
 ```
 
 *（可选增强：高拟真 `.sf2` 音色渲染）*：如果电脑装有 [TuxGuitar](https://www.tuxguitar.app/) 或 [FluidSynth](https://www.fluidsynth.org/)，`gp_tool.py` 会自动探测其动态库与 `.sf2` 音色文件（也可将任意 `.sf2` 放进 `./soundfonts/` 或设置环境变量 `AI_GUITAR_TAB_SF2`）。即便完全没装外部合成器，脚本也会自动启用内置拨弦合成器完成 `render` 与 `verify` 闭环。

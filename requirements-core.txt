@@ -1,0 +1,5 @@
+# Minimal mode (~0.5MB): edit/compile/validate/inspect/ascii/export/
+# preview/revoice existing tabs. gp_tool.py and fretboard_solver.py
+# lazy-load the DSP stack, so these work with only PyGuitarPro.
+#   pip install -r requirements-core.txt
+PyGuitarPro>=0.9.3

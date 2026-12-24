@@ -81,7 +81,9 @@ python -m venv .venv
 # macOS / Linux:
 # source .venv/bin/activate
 
-pip install -r requirements.txt
+pip install -r requirements.txt   # full pipeline
+# Minimal mode (edit/compile/validate tabs only, ~0.5MB):
+# pip install -r requirements-core.txt
 ```
 
 *(Optional for high-realism `.gp5` SoundFont rendering)*: Install [FluidSynth](https://www.fluidsynth.org/) or [TuxGuitar](https://www.tuxguitar.app/) and place any General MIDI `.sf2` SoundFont in `./soundfonts/` (or set `AI_GUITAR_TAB_SF2=/path/to/soundfont.sf2`). If absent, `gp_tool.py` automatically falls back to its built-in plucked-string synthesizer so `render` and `verify` still work out of the box.

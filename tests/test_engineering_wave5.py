@@ -315,3 +315,26 @@ class TestPhraseEnergyFeatures(unittest.TestCase):
         c = self._vec(drums_db=-64.0)
         d = self._vec(drums_db=-60.0, guitar_db=-22.0)
         self.assertGreaterEqual(float(np.dot(c, d)), 0.86)
+
+
+class TestRequirementsSplit(unittest.TestCase):
+    def test_split_files(self):
+        root = Path(__file__).parent.parent
+        names = ["core", "dsp", "transcribe", "separation", "f0",
+                 "optional"]
+        texts = {}
+        for n in names:
+            f = root / f"requirements-{n}.txt"
+            self.assertTrue(f.exists(), f)
+            texts[n] = f.read_text()
+        full = (root / "requirements.txt").read_text()
+        for n in names[:-1]:  # full = all but optional
+            self.assertIn(f"-r requirements-{n}.txt", full)
+        self.assertNotIn("requirements-optional", full.split("#")[-1]
+                         .replace("except requirements-optional.txt", ""))
+        joined = "\n".join(texts.values()) + full
+        self.assertNotIn("\ntorchaudio", joined)
+        self.assertIn("basic-pitch[onnx]", texts["transcribe"])
+        self.assertIn("static-ffmpeg", texts["optional"])
+        self.assertNotIn("static-ffmpeg", texts["core"] + texts["dsp"])
+        self.assertIn("PyGuitarPro", texts["core"])

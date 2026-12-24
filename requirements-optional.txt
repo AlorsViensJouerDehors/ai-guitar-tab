@@ -1,0 +1,11 @@
+# Truly optional extras — install only if you need them.
+#
+# static-ffmpeg: only needed when the system has no ffmpeg/ffprobe
+# on PATH (code already falls back to the system binaries).
+static-ffmpeg>=2.5
+#
+# Beat This! beat/downbeat backend (CPJKU, ISMIR 2024; MIT code and
+# weights, weights NOT bundled — small0 ~8MB / final0 ~78MB download
+# on first use). Enable: audio_prep.py analyze --beat-backend beat-this
+# beat-this>=1.0
+# rotary-embedding-torch

@@ -1,31 +1,12 @@
-# Core DSP, Guitar Pro (.gp5) compilation & fretboard solver
-numpy>=1.24.0
-scipy>=1.10.0
-soundfile>=0.12.1
-librosa>=0.10.1
-PyGuitarPro>=0.9.3
-static-ffmpeg>=2.5
-
-# Polyphonic guitar/bass pitch radar (ONNX backend, Python 3.10-3.12 compatible)
-basic-pitch>=0.3.0
-onnxruntime>=1.17.0
-
-# 6-stem source separation (htdemucs_6s isolates dedicated guitar & bass stems)
-torch>=2.1.0
-torchaudio>=2.1.0
-demucs>=4.0.1
-
-# Optional: monophonic solo / pitch-bend contour tracking (--f0).
-# SwiftF0 is the default F0 engine (MIT, 132KB ONNX model, CPU RTF ~0.1);
-# TorchCREPE is the fallback when swift-f0 is not installed.
-swift-f0>=0.3.0
-torchcrepe>=0.0.22
-
-# Optional: Beat This! beat/downbeat backend (CPJKU, ISMIR 2024).
-# Code and weights are MIT, but weights are NOT bundled with this repo:
-# installing the package lets it download the small0 (~8MB) or final0
-# (~78MB) checkpoint on first use. Enable with:
-#   audio_prep.py analyze <song> --beat-backend beat-this
-# Without it, analyze falls back to the built-in librosa beat grid.
-# beat-this>=1.0
-# rotary-embedding-torch
+# Full install (everything except requirements-optional.txt).
+# Split files let you install only what you need — minimal
+# edit/compile/validate mode is requirements-core.txt alone
+# (~0.5MB vs ~1.7GB full):
+#   pip install -r requirements-core.txt          # minimal
+#   pip install -r requirements.txt               # full pipeline
+#   pip install -r requirements-optional.txt      # + static-ffmpeg etc.
+-r requirements-core.txt
+-r requirements-dsp.txt
+-r requirements-transcribe.txt
+-r requirements-separation.txt
+-r requirements-f0.txt

@@ -1,0 +1,7 @@
+# Optional monophonic solo / pitch-bend contour tracking (--f0).
+# SwiftF0 is the default F0 engine (MIT, 132KB ONNX model, CPU
+# RTF ~0.1); TorchCREPE is the fallback (needs torch from
+# requirements-separation.txt; models: tiny|full only, full is
+# ~20x tiny / ~6x realtime on CPU).
+swift-f0>=0.3.0
+torchcrepe>=0.0.22
