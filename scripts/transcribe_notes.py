@@ -46,6 +46,42 @@ def midi_to_name(m: int) -> str:
     return f"{NOTE_NAMES[m % 12]}{(m // 12) - 1}"
 
 
+def _basic_pitch_model(model_path, intra_op_threads: int = 2):
+    """Build a basic_pitch Model with an ONNX session pinned to
+    ``intra_op_threads``.
+
+    basic_pitch does not expose SessionOptions; its default ORT
+    threading measured ~2x slower than intra_op=2 on a 4-core CPU
+    (30s clip: 2.31s default vs 1.17s intra=2, 1.98s intra=4).
+    We construct the Model object manually for the ONNX backend and
+    fall back to the stock constructor on any mismatch (other
+    backends / future basic_pitch versions). Set
+    AI_GUITAR_TAB_ORT_THREADS=0 to disable pinning."""
+    from basic_pitch.inference import Model
+
+    env = os.environ.get("AI_GUITAR_TAB_ORT_THREADS")
+    if env is not None:
+        try:
+            intra_op_threads = int(env)
+        except ValueError:
+            pass
+    if intra_op_threads and str(model_path).endswith(".onnx"):
+        try:
+            import onnxruntime as ort
+
+            opts = ort.SessionOptions()
+            opts.intra_op_num_threads = int(intra_op_threads)
+            model = Model.__new__(Model)
+            model.model_type = Model.MODEL_TYPES.ONNX
+            model.model = ort.InferenceSession(
+                str(model_path), sess_options=opts,
+                providers=["CPUExecutionProvider"])
+            return model
+        except Exception:
+            pass  # fall through to stock construction
+    return Model(model_path)
+
+
 def run_basic_pitch_onnx(
     wav_path: Path,
     onset_threshold: float = 0.50,
@@ -53,12 +89,14 @@ def run_basic_pitch_onnx(
     min_note_len_ms: float = 75.0,
     min_freq: float = 75.0,
     max_freq: float = 1400.0,
+    ort_intra_op_threads: int = 2,
 ) -> list[dict[str, Any]]:
     """Run Spotify Basic Pitch ONNX model and return clean note event dicts."""
     from basic_pitch import ICASSP_2022_MODEL_PATH
-    from basic_pitch.inference import Model, predict
+    from basic_pitch.inference import predict
 
-    model = Model(ICASSP_2022_MODEL_PATH)
+    model = _basic_pitch_model(ICASSP_2022_MODEL_PATH,
+                               intra_op_threads=ort_intra_op_threads)
     _, _, note_events = predict(
         str(wav_path),
         model_or_model_path=model,

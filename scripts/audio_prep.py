@@ -1346,11 +1346,45 @@ def score_chord_bank(avg_spec: np.ndarray, entries: list[dict[str, Any]],
     return ranked
 
 
+def segment_cqt_mean(path: Path, intervals: list[tuple[float, float]],
+                     sr: int = 22050, hop: int = 256,
+                     fmin_hz: float = 82.41, n_bins: int = 48,
+                     pad_sec: float = 0.75) -> np.ndarray | None:
+    """Mean CQT spectrum over ``intervals`` loading ONLY those spans
+    (plus ``pad_sec`` context each side for CQT edge effects, trimmed
+    back off before averaging).
+
+    chord-probe used to load + CQT the whole file to inspect one bar
+    (186s song, 1 bar: 8.6s). Pooling repeating bars (3,7,11,15) now
+    loads each bar separately instead of the whole span between them.
+    Returns None when no interval overlaps the audio."""
+    vecs = []
+    for start, end in intervals:
+        if end <= 0:
+            continue
+        load_start = max(0.0, start - pad_sec)
+        y, _ = load_mono(Path(path), sr=sr, start=load_start,
+                         end=end + pad_sec)
+        if len(y) < hop * 2:
+            continue
+        C = np.abs(librosa.cqt(y=y, sr=sr, hop_length=hop, fmin=fmin_hz,
+                               n_bins=n_bins, bins_per_octave=12))
+        offset = start - load_start  # seconds of pad actually present
+        f0 = max(0, int(librosa.time_to_frames(offset, sr=sr, hop_length=hop)))
+        f1 = min(C.shape[1],
+                 max(f0 + 1, int(librosa.time_to_frames(
+                     offset + (end - start), sr=sr, hop_length=hop))))
+        if f0 < C.shape[1]:
+            vecs.append(np.mean(C[:, f0:f1], axis=1))
+    if not vecs:
+        return None
+    return np.mean(vecs, axis=0)
+
+
 def cmd_chord_probe(args: argparse.Namespace) -> int:
     """Average 48-bin exact-octave CQT across repeating bar(s) to disambiguate chord quality & octave."""
     src = Path(args.audio)
     sr = 22050
-    y, _ = load_mono(src, sr=sr)
     bpm = float(args.bpm)
     bpb = int(args.beats_per_bar)
     beat_dur = 60.0 / bpm
@@ -1366,7 +1400,6 @@ def cmd_chord_probe(args: argparse.Namespace) -> int:
         b_from, b_to = float(parts[0]), float(parts[1])
 
     hop = 256
-    C = np.abs(librosa.cqt(y=y, sr=sr, hop_length=hop, fmin=librosa.note_to_hz("E2"), n_bins=48, bins_per_octave=12))
     note_names_48 = [f"{NOTE_NAMES[(40 + i) % 12]}{(40 + i) // 12 - 1}" for i in range(48)]
 
     beat_times = None
@@ -1383,18 +1416,12 @@ def cmd_chord_probe(args: argparse.Namespace) -> int:
                                    np.asarray(beat_times, dtype=float)))
         return t0 + beat_float * beat_dur
 
-    bar_vecs = []
-    for b in bars:
-        s_sec = beat_to_sec((b - 1) * bpb + b_from)
-        e_sec = beat_to_sec((b - 1) * bpb + b_to)
-        f0 = max(0, int(librosa.time_to_frames(s_sec, sr=sr, hop_length=hop)))
-        f1 = min(C.shape[1], max(f0 + 1, int(librosa.time_to_frames(e_sec, sr=sr, hop_length=hop))))
-        if f0 < C.shape[1]:
-            bar_vecs.append(np.mean(C[:, f0:f1], axis=1))
-    if not bar_vecs:
+    intervals = [(beat_to_sec((b - 1) * bpb + b_from),
+                  beat_to_sec((b - 1) * bpb + b_to)) for b in bars]
+    avg_spec = segment_cqt_mean(src, intervals, sr=sr, hop=hop,
+                                fmin_hz=librosa.note_to_hz("E2"), n_bins=48)
+    if avg_spec is None:
         raise ValueError("Selected bars are out of audio bounds; check --bar1-offset and --bpm.")
-
-    avg_spec = np.mean(bar_vecs, axis=0)
 
     # Top individual MIDI pitches present
     top_idx = np.argsort(avg_spec)[::-1][:10]
@@ -1423,19 +1450,10 @@ def cmd_chord_probe(args: argparse.Namespace) -> int:
     bass_root_pc = None
     bass_dist = None
     if getattr(args, "bass_audio", None):
-        yb, _ = load_mono(Path(args.bass_audio), sr=sr)
-        Cb = np.abs(librosa.cqt(y=yb, sr=sr, hop_length=hop, fmin=librosa.note_to_hz("E1"),
-                                n_bins=36, bins_per_octave=12))
-        b_vecs = []
-        for b in bars:
-            s_sec = beat_to_sec((b - 1) * bpb + b_from)
-            e_sec = beat_to_sec((b - 1) * bpb + b_to)
-            f0b = max(0, int(librosa.time_to_frames(s_sec, sr=sr, hop_length=hop)))
-            f1b = min(Cb.shape[1], max(f0b + 1, int(librosa.time_to_frames(e_sec, sr=sr, hop_length=hop))))
-            if f0b < Cb.shape[1]:
-                b_vecs.append(np.mean(Cb[:, f0b:f1b], axis=1))
-        if b_vecs:
-            b_avg = np.mean(b_vecs, axis=0)
+        b_avg = segment_cqt_mean(Path(args.bass_audio), intervals, sr=sr,
+                                 hop=hop, fmin_hz=librosa.note_to_hz("E1"),
+                                 n_bins=36)
+        if b_avg is not None:
             # Bass CQT fmin=E1 (MIDI 28): bin i is pc (28+i)%12, not i%12.
             pc_energy = bass_pc_energy(b_avg, fmin_midi=28)
             bass_root_pc = int(np.argmax(pc_energy))

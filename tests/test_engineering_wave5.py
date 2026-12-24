@@ -152,3 +152,104 @@ class TestPrepCache(unittest.TestCase):
                 r4 = ap.analyze_song(wav, no_separate=True,
                                      use_prep_cache=False)
                 self.assertFalse(r4["prep_cached"])
+
+
+class TestBasicPitchOrtThreads(unittest.TestCase):
+    def test_intra_op_injected(self):
+        # Stub basic_pitch.inference.Model + onnxruntime; assert the
+        # session is created with intra_op_num_threads=2 and the Model
+        # object is assembled for the ONNX backend.
+        import types
+        calls = {}
+
+        class FakeOpts:
+            pass
+
+        class FakeSession:
+            def __init__(self, path, sess_options=None, providers=None):
+                calls["path"] = path
+                calls["intra"] = sess_options.intra_op_num_threads
+                calls["providers"] = providers
+
+        fake_ort = types.SimpleNamespace(SessionOptions=FakeOpts,
+                                         InferenceSession=FakeSession)
+
+        class FakeModel:
+            class MODEL_TYPES:
+                ONNX = "onnx"
+
+            def __init__(self, path):
+                calls["stock"] = path
+
+        fake_inf = types.SimpleNamespace(Model=FakeModel)
+        with mock.patch.dict(sys.modules,
+                             {"onnxruntime": fake_ort,
+                              "basic_pitch.inference": fake_inf}), \
+                mock.patch.dict("os.environ", {}, clear=True):
+            m = tn._basic_pitch_model("/tmp/model.onnx", intra_op_threads=2)
+        self.assertEqual(calls["intra"], 2)
+        self.assertNotIn("stock", calls)
+        self.assertEqual(m.model_type, "onnx")
+        self.assertIsInstance(m.model, FakeSession)
+
+    def test_env_zero_disables_pinning(self):
+        import types
+        calls = {}
+
+        class FakeModel:
+            class MODEL_TYPES:
+                ONNX = "onnx"
+
+            def __init__(self, path):
+                calls["stock"] = path
+
+        fake_inf = types.SimpleNamespace(Model=FakeModel)
+        with mock.patch.dict(sys.modules,
+                             {"basic_pitch.inference": fake_inf}), \
+                mock.patch.dict("os.environ",
+                                {"AI_GUITAR_TAB_ORT_THREADS": "0"}):
+            tn._basic_pitch_model("/tmp/model.onnx", intra_op_threads=2)
+        self.assertEqual(calls.get("stock"), "/tmp/model.onnx")
+
+
+class TestChordProbeIntervalLoad(unittest.TestCase):
+    def test_only_target_bars_loaded(self):
+        import soundfile as sf
+        with tempfile.TemporaryDirectory() as td:
+            sr = 22050
+            # 64s: E-major-ish chord only in bars 29-32 (56-64s @120bpm)
+            y = np.zeros(sr * 64, dtype=np.float32)
+            t = np.arange(sr * 8) / sr
+            seg = sum(0.2 * np.sin(2 * np.pi * f * t)
+                      for f in (82.41, 123.47, 164.81, 207.65))
+            y[sr * 56:] = seg.astype(np.float32)
+            wav = Path(td) / "g.wav"; sf.write(str(wav), y, sr)
+            loads = []
+            real_load = ap.load_mono
+
+            def recording_load(path, sr=22050, start=None, end=None):
+                loads.append((start, end))
+                return real_load(path, sr=sr, start=start, end=end)
+
+            args = argparse.Namespace(
+                audio=str(wav), bpm=120.0, beats_per_bar=4,
+                bar1_offset=0.0, bars="29,31", beat_range=None,
+                roots=None, custom=None, top=5, harmonic_profile="geom",
+                bank="full", quality_lambda=0.1, bass_audio=None,
+                bass_weight=0.2, beat_times=None, json=True)
+            import io, contextlib
+            buf = io.StringIO()
+            with mock.patch.object(ap, "load_mono", recording_load), \
+                    contextlib.redirect_stdout(buf):
+                rc = ap.cmd_chord_probe(args)
+            self.assertEqual(rc, 0)
+            result = json.loads(buf.getvalue())
+            self.assertTrue(result["top_chords"])
+            # every load is a bounded interval near the target bars,
+            # never the whole 64s file
+            self.assertTrue(loads)
+            for start, end in loads:
+                self.assertIsNotNone(start)
+                self.assertIsNotNone(end)
+                self.assertLess(end - start, 6.0)
+                self.assertGreater(start, 50.0)
