@@ -55,10 +55,10 @@ flowchart LR
 
 | 脚本工具 | 为多模态大模型提供的核心能力 |
 | :--- | :--- |
-| **`audio_prep.py`** | • **`separate` / `analyze`**：内置 `htdemucs_6s` 六分轨分离（独立拆出 `guitar`、`bass`、`drums`、`other` 等并自动落盘缓存），基于**纯鼓轨活跃区连续节拍线性回归**消除帧量化误差（达 `0.01` BPM 精度），自动提示降调调弦并聚类全曲 4 小节重复段落（`A/B/C...`）。<br>• **`listen`**：扒谱听音神器！切出 `<=35s` 的 22kHz 轻量 WAV（确保多模态模型 100% 完整读取不截断），支持**不变调慢放（`--speed 0.7`）**、**叠加节拍器 Click** 以及混入 `other.wav` 泄露吉他。<br>• **`chord-probe`**：**精确八度和弦探测仪**！将多遍重复小节做 48-bin（`E2–D#6`）CQT 频谱平均，用理想泛音模板（`f0 + 2f0 + 3f0 + 4f0`）对高/低八度候选和弦打分排名，专治 `A5` vs `Asus4`、`D` vs `Dm` 与高低八度归属疑难杂症。 |
-| **`transcribe_notes.py`** | 基于 **Spotify Basic Pitch (ONNX)** 提取复音初稿并自动过滤 `+12/+19/+24` 半音失真泛音幽灵；加 `--crepe` 调用 **TorchCREPE full** 并将音符置信融合进初稿；`--engine muscriptor|external` 与 `--channel left|right|mid|side` 可选用户自装后端/立体声声道（不打包权重）。 |
+| **`audio_prep.py`** | • **`separate` / `analyze`**：内置 `htdemucs_6s` 六分轨分离（独立拆出 `guitar`、`bass`、`drums`、`other` 等并自动落盘缓存；缓存键含 `--shifts`/`--overlap`/`--segment`/后端，改参不会静默命中旧缓存），基于**纯鼓轨活跃区连续节拍线性回归**消除帧量化误差（达 `0.01` BPM 精度），自动提示降调调弦并聚类全曲 4 小节重复段落（`A/B/C...`）。可选 `--beat-backend beat-this` 接入 **Beat This!**（CPJKU，代码与权重 MIT，权重不打包、用户自装 `pip install beat-this rotary-embedding-torch`，`small0` 约 8MB 首次自动下载）做节拍/重拍跟踪，装不上自动回退内置 librosa 网格并在报告中注明原因。<br>• **`listen`**：扒谱听音神器！切出 `<=35s` 的 22kHz 轻量 WAV（确保多模态模型 100% 完整读取不截断），支持**不变调慢放（`--speed 0.7`）**、**叠加节拍器 Click** 以及混入 `other.wav` 泄露吉他。<br>• **`chord-probe`**：**精确八度和弦探测仪**！将多遍重复小节做 48-bin（`E2–D#6`）CQT 频谱平均，用理想泛音模板对高/低八度候选和弦打分排名（`--harmonic-profile geom|clean|distorted` 默认 `geom`，`--bank core|full` + 复杂度先验，可选 `--bass-audio` 贝斯根音软先验），输出按（根音，品质）去重并给出 top1–top2 **margin 三档置信**（`<1` 不可判 / `1–4` 候选集 / `>=4` 可采信），专治 `A5` vs `Asus4`、`D` vs `Dm` 与高低八度归属疑难杂症。 |
+| **`transcribe_notes.py`** | 基于 **Spotify Basic Pitch (ONNX)** 提取复音初稿并自动过滤 `+12/+19/+24` 半音失真泛音幽灵；`--f0` 单音追踪默认 **SwiftF0**（MIT，132KB ONNX，懒加载、TorchCREPE 回退）并将音符置信融合进初稿；`--channel both|auto` 左右声道分别转写再合并去重（硬声像双吉他不再被 mono 混音塌缩）；`--multi-grid` 按小节在八分/十六分/三连音/swing 网格间选格；`--engine muscriptor|external` 可选用户自装后端（不打包权重）。 |
 | **`fretboard_solver.py`** | **Viterbi 动态规划指板指法优化器**：综合把位移动代价、`<=4` 品跨度限制与空弦偏好自动分配最佳弦品；支持一键在不同调弦（`standard`、`drop_d`、`eb_standard`、`d_standard` 等）或目标把位间重新编配指法（`revoice`）。 |
-| **`gp_tool.py`** | • **`build` / `inspect` / `validate` / `ascii`**：将大模型极易读写精修的声明式 `tab.json`（`patterns + arrangement`）编译为 100% 兼容 TuxGuitar / Guitar Pro 5~8 的 `.gp5`，内置每小节拍数严格校验、多语种曲名防乱码转写与清晰的 6 线 ASCII 谱预览。<br>• **`render` / `verify`**：自动探测本地 FluidSynth + `.sf2` 音色库渲染真音色（未安装时自动无缝切换内置物理拨弦合成器兜底），输出 **`12-bin Chroma`（音名吻合度）+ `48-bin Octave-CQT`（含八度精确吻合度）** 双指标与 **左耳原曲 / 右耳合成谱立体声 A/B WAV**。一旦音名对但高/低了一个八度，立即抛出 `[!] OCTAVE WARNING`！ |
+| **`gp_tool.py`** | • **`build` / `inspect` / `validate` / `ascii`**：将大模型极易读写精修的声明式 `tab.json`（`patterns + arrangement`）编译为 100% 兼容 TuxGuitar / Guitar Pro 5~8 的 `.gp5`，内置每小节拍数严格校验、多语种曲名防乱码转写与清晰的 6 线 ASCII 谱预览。<br>• **`render` / `verify`**：自动探测本地 FluidSynth + `.sf2` 音色库渲染真音色（未安装时自动无缝切换内置物理拨弦合成器兜底），输出 **`12-bin Chroma`（音名吻合度）+ `48-bin Octave-CQT`（含八度精确吻合度）** 双指标、辅助 **`onset_f1` / `roll_f1`**（抓漏扫弦/多音）、active-only 双报与 **左耳原曲 / 右耳合成谱立体声 A/B WAV**。verify 是烂谱过滤器不是好谱证明：音名对但高/低一个八度抛 `[!] OCTAVE WARNING`，对齐滞后 `>100ms` 抛 LAG WARNING，静音小节剔除不计 0 分。<br>• **`export`**：零新依赖导出 **MIDI**（弦=通道版，string/fret 可往返恢复；`--track-channels` 出播放版）、**MusicXML 4.0**（TAB 谱表 + `technical string/fret` + 和弦 `harmony` 标签）与 **alphaTex**（alphaTab 文本格式）。<br>• **`preview`**：单文件 HTML 谱面预览（离线可开）：逐小节 **confidence 色条 + 低置信过滤**、和弦/段落标签、点击小节 WebAudio 拨弦试听、整轨播放高亮跟随、40–160% 变速。<br>• **`practice`**：慢练音频生成：`--bars 81-88 --tempo 0.5,0.7,1.0 --repeat 2` 按谱面重渲染（音高天然准确），带节拍器 click、预备拍与速度爬坡 loop，可 `--split` 按速度分文件。 |
 | **`tab_pipeline.py`** | 一键串联分轨、节拍结构分析、初稿转写、`.gp5` 编译、双指标 A/B 对轨与 ASCII 预览，快速拉起单曲扒谱工作台。 |
 
 ---
@@ -115,6 +115,16 @@ python scripts/audio_prep.py chord-probe ".cache/stems/<song_hash>/guitar.wav" \
 python scripts/gp_tool.py verify "final.gp5" \
   --ref ".cache/stems/<song_hash>/guitar.wav" \
   --bar1-offset 0.42 --bpm 130 --bars 1-16 --auto-align --ab-out "ab_check.wav"
+
+# 5. 导出 MIDI / MusicXML / alphaTex（string/fret 全部保留，零新依赖）
+python scripts/gp_tool.py export "final.tab.json" --format all -o "final"
+
+# 6. 单文件 HTML 预览（confidence 色条、低置信过滤、点击试听）
+python scripts/gp_tool.py preview "final.tab.json" -o "final-preview.html"
+
+# 7. 慢练音频：81-88 小节 50%→70%→100% 爬坡 loop，带节拍器与预备拍
+python scripts/gp_tool.py practice "final.tab.json" \
+  --bars 81-88 --tempo 0.5,0.7,1.0 --repeat 2 -o "practice_81-88.wav"
 ```
 
 ---
@@ -126,7 +136,8 @@ ai-guitar-tab/
 ├── SKILL.md                          # 标准 Agent Skill 工作流规范与防踩坑铁律
 ├── README.md                         # 英文主页（默认展示，顶部可切换中文）
 ├── README.zh-CN.md                   # 简体中文主页（顶部可切换英文）
-├── requirements.txt                  # Python 依赖清单
+├── requirements.txt                  # Python 依赖清单（可选后端以注释形式列出）
+├── tests/                            # unittest 回归测试（python -m unittest discover -s tests）
 ├── references/
 │   ├── tab_json_schema.md            # tab.json 声明式中间格式与演奏技巧标记规范
 │   └── tunings_and_chords.json       # 常用吉他/贝斯调弦、GM 音色编号与开放和弦指型库
@@ -134,7 +145,7 @@ ai-guitar-tab/
     ├── audio_prep.py                 # Demucs 六分轨缓存、0.01 BPM 拟合、慢放带节拍器切片、chord-probe
     ├── transcribe_notes.py           # Basic Pitch ONNX 多音转写 + 泛音幽灵过滤 + TorchCREPE 推弦追踪
     ├── fretboard_solver.py           # Viterbi 动态规划指板指法求解与调弦重编配
-    ├── gp_tool.py                    # GP3/4/5 解析、ASCII 谱、编译校验、音色渲染与双指标立体声 A/B 质检
+    ├── gp_tool.py                    # GP3/4/5 解析、ASCII 谱、编译校验、渲染/双指标 A/B 质检、MIDI/MusicXML/alphaTex 导出、HTML 预览、慢练音频
     └── tab_pipeline.py               # 一键初稿与对轨流水线入口
 ```
 
