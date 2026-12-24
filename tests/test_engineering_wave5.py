@@ -258,20 +258,22 @@ class TestChordProbeIntervalLoad(unittest.TestCase):
 
 class TestOctaveWarningGate(unittest.TestCase):
     def test_corn_wave_bright_timbre_no_warning(self):
-        # measured false positive: 88.5 / 68.8 / shift -4.5 (and 0.0)
-        for shift in (-4.5, 0.0, -1.2):
-            warn, note = gp_tool.octave_assessment(88.5, 68.8, shift)
-            self.assertIsNone(warn, shift)
-            self.assertIsNotNone(note, shift)
+        # measured false positive: per-bar shifts bimodal 0/-12 (means
+        # -4.5..-1.2 by segment); mode is 0, so no octave warning
+        for shifts in ([0] * 9 + [-12] * 7, [0] * 14 + [-12, -7],
+                       [0] * 16):
+            warn, note = gp_tool.octave_assessment(88.5, 68.8, shifts)
+            self.assertIsNone(warn, shifts)
+            self.assertIsNotNone(note, shifts)
 
     def test_true_octave_error_warns(self):
-        warn, note = gp_tool.octave_assessment(90.0, 55.0, -11.0)
+        warn, note = gp_tool.octave_assessment(90.0, 55.0, [-12] * 14 + [0] * 2)
         self.assertIn("TOO LOW", warn)
-        warn, _ = gp_tool.octave_assessment(90.0, 55.0, 12.0)
+        warn, _ = gp_tool.octave_assessment(90.0, 55.0, [12] * 14 + [0] * 2)
         self.assertIn("TOO HIGH", warn)
 
     def test_healthy_scores_quiet(self):
-        self.assertEqual(gp_tool.octave_assessment(90.0, 82.0, 0.0),
+        self.assertEqual(gp_tool.octave_assessment(90.0, 82.0, [0] * 16),
                          (None, None))
 
 

@@ -103,11 +103,11 @@ python scripts/gp_tool.py practice "final.tab.json" \
 | 信号 | 抓什么 | 怎么读 |
 | :--- | :--- | :--- |
 | `Pitch/Chroma (12-bin)` | 音名/和弦根音错 | 只是头条分；漏扫弦会被平均掉 |
-| `Octave-CQT (48-bin)` + shift | 八度归属错 | `[!] OCTAVE WARNING` 要求真实位移（`\|shift\| >= 5.5` 半音）；gap 大但 shift≈0 多半是明亮音色 vs 合成器的差别——先跑 `+12`/`-12` 变体对照再决定移不移八度 |
+| `Octave-CQT (48-bin)` + shift | 八度归属错 | `[!] OCTAVE WARNING` 要求逐小节 shift 众数恰为 `+-12` 半音且占比 >=60%（逐小节 shift 是 0/-12 双峰，均值无意义）；无此一致性时 gap 大多半是明亮音色 vs 合成器的差别——先跑 `+12`/`-12` 变体对照再决定移不移八度 |
 | `onset_f1`（precision/recall） | 多音/漏音的起音 | precision 低 = 谱里多了起音；recall 低 = 漏了起音；两者都 `>=0.8` 但 Chroma 一般 = 节奏对、音高错 |
 | `roll_f1` | 音高+时间占用 | Chroma 的帧级补充；roll 低 + Chroma 高 = 音对、位置/时值错 |
 | active-only vs 头条分 | 整小节缺失/多余 | 头条低 + active-only 高 = 查 `missing_bars`/`extra_bars`，不是每个音都错。静音小节剔除计分，永不记 0 分 |
-| lag / tuning 告警 | 对齐与调弦漂移 | `\|lag\| > 100ms` 抛 LAG WARNING（对照 `onset_corr_zerolag` 与 `onset_corr`）；shift `>=0.8` 半音抛 TUNING SHIFT WARNING，只报告、绝不静默补偿 |
+| lag / tuning 告警 | 对齐与调弦漂移 | `\|lag\| > 100ms` 抛 LAG WARNING（对照 `onset_corr_zerolag` 与 `onset_corr`）；逐小节 shift 众数恰为 `+-1` 半音且占比 >=60% 抛 TUNING SHIFT WARNING（报告分布，只报告、绝不静默补偿） |
 
 左右耳 A/B 复听依然是必选项。指标负责便宜地过滤烂谱，耳朵负责拍板。
 

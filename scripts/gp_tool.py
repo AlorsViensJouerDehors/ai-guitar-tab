@@ -474,6 +474,15 @@ def compile_tab_json_to_gp5(spec: dict[str, Any], out_path: Path) -> tuple[gp.So
         max_bars = max(max_bars, len(bars))
     if max_bars == 0:
         raise ValueError("No measures found in any track")
+    # Shorter tracks are padded with empty bars to max_bars below; that
+    # must never be silent -- deleting a tail bar from one track only
+    # otherwise "resurrects" it as an empty bar (corn wave bar 102).
+    for t_idx, (tr_spec, bars) in enumerate(expanded_tracks):
+        if len(bars) < max_bars:
+            warnings.append(
+                f"track '{tr_spec.get('name', f'Track {t_idx + 1}')}' has "
+                f"{len(bars)} bars, padded with empty bars to {max_bars} "
+                "(longest track); check for a truncated or extra tail bar")
 
     # Build unified MeasureHeaders
     headers: list[gp.MeasureHeader] = []
@@ -2478,31 +2487,94 @@ def lag_warning(lag_ms: float, warped: bool = False) -> str | None:
             "are lag-compensated; check onset_corr_zerolag).")
 
 
-def octave_assessment(avg_chroma: float, avg_oct_cqt: float,
-                      avg_shift_st: float) -> tuple[str | None, str | None]:
-    """(octave_warning, timbre_note) from verify totals.
+def shift_assessment(avg_chroma: float, avg_oct_cqt: float,
+                     bar_shifts) -> dict[str, Any]:
+    """Octave/tuning warnings from the per-bar best-lag pitch shifts.
 
-    A true +-1 octave error shows BOTH a chroma/OctCQT gap AND a large
-    best-lag pitch shift (|shift| >= 5.5 st, halfway to an octave).
-    The gap alone false-positives on bright/strong-harmonic guitar
-    timbres vs the pluck synth (corn wave benchmark: Chroma 88.5,
-    OctCQT 68.8, shift -4.5..0, and the +12 variant scored WORSE —
-    register was right, warning said TOO LOW). Gap-without-shift is
-    reported as a timbre note, not an octave warning."""
+    Per-bar shifts are integers and typically BIMODAL (corn wave, 101
+    bars: 62x 0, 25x -12, rest scattered): bars whose mean CQT profile
+    matches at the written register alternate with bars matching one
+    octave down on harmonics. Any mean of that distribution (-1..-6 st)
+    is an arithmetic artefact -- the old mean-based gates fired TUNING
+    on 5 of 7 segments (a -5 st "tuning" error is not a tuning error)
+    and OCTAVE on the 7x0 + 7x-12 segment (mean -6.1). A real tuning
+    or octave error is CONSISTENT, so gate on the mode instead:
+
+    - TUNING: mode is exactly +-1 st in >= 60% of scored bars.
+    - OCTAVE: mode is exactly +-12 st in >= 60% of scored bars (plus
+      the historical evidence gate: chroma/OctCQT gap >= 14pt or
+      chroma >= 80, so a tab that is simply wrong everywhere does not
+      get an octave diagnosis).
+    - A chroma/OctCQT gap without a gated mode is a timbre note.
+
+    Returns mode/median/share/distribution alongside the warnings so
+    the report shows the distribution, not just a mean."""
+    shifts = [int(round(float(s))) for s in bar_shifts]
     gap = avg_chroma - avg_oct_cqt
-    if abs(avg_shift_st) >= 5.5 and (gap >= 14.0 or avg_chroma >= 80.0):
-        direction = ("TOO HIGH (likely +1 octave)" if avg_shift_st > 0
+    if not shifts:
+        return {"mode_st": None, "median_st": None, "mode_share": 0.0,
+                "distribution": {}, "distribution_str": "",
+                "octave_warning": None, "octave_timbre_note": None,
+                "tuning_shift_warning": None}
+    counts: dict[int, int] = {}
+    for s in shifts:
+        counts[s] = counts.get(s, 0) + 1
+    # Mode; ties break toward 0 (the no-error reading) so a 50/50
+    # 0/-12 split reports mode 0 -- the >=60% gate blocks warnings
+    # either way, this only keeps the reported mode honest.
+    mode_st, mode_count = max(counts.items(),
+                              key=lambda kv: (kv[1], -abs(kv[0]), kv[0]))
+    mode_share = mode_count / len(shifts)
+    ordered = sorted(shifts)
+    mid = len(ordered) // 2
+    median_st = (float(ordered[mid]) if len(ordered) % 2
+                 else (ordered[mid - 1] + ordered[mid]) / 2.0)
+    distribution = {str(s): counts[s] for s in sorted(counts)}
+    distribution_str = ", ".join(
+        f"{s:+d}x{c}" if s else f"0x{c}"
+        for s, c in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
+    consistent = mode_share >= 0.60
+
+    octave_warning = None
+    if consistent and abs(mode_st) == 12 and (gap >= 14.0 or avg_chroma >= 80.0):
+        direction = ("TOO HIGH (likely +1 octave)" if mode_st > 0
                      else "TOO LOW (likely -1 octave)")
-        return (f"Pitch classes match ({avg_chroma}% Chroma) but 48-bin "
-                f"Octave-CQT is only {avg_oct_cqt}% (pitch shift "
-                f"{avg_shift_st:+.1f} st -> tab sounds {direction})!"), None
-    if avg_chroma >= 80.0 and gap >= 14.0:
-        return None, (f"Chroma/OctCQT gap {gap:.1f}pt but pitch shift only "
-                      f"{avg_shift_st:+.1f} st (<5.5): likely bright-timbre / "
-                      "harmonic-content difference vs synth, NOT an octave "
-                      "error. Confirm with a +12/-12 variant verify before "
-                      "shifting register.")
-    return None, None
+        octave_warning = (
+            f"Pitch classes match ({avg_chroma}% Chroma) but 48-bin "
+            f"Octave-CQT is only {avg_oct_cqt}% and the per-bar pitch "
+            f"shift mode is {mode_st:+d} st in {mode_count}/{len(shifts)} "
+            f"bars ({distribution_str}) -> tab sounds {direction}!")
+    tuning_warning = None
+    if consistent and abs(mode_st) == 1 and not octave_warning:
+        tuning_warning = (
+            f"Per-bar pitch shift mode {mode_st:+d} st in "
+            f"{mode_count}/{len(shifts)} bars ({distribution_str}; "
+            "reported, NOT compensated): check tab tuning / capo / "
+            "reference tuning.")
+    timbre_note = None
+    if not octave_warning and avg_chroma >= 80.0 and gap >= 14.0:
+        timbre_note = (
+            f"Chroma/OctCQT gap {gap:.1f}pt but per-bar pitch shift mode "
+            f"is {mode_st:+d} st ({mode_count}/{len(shifts)} bars; "
+            f"distribution {distribution_str}), not a consistent +-12: "
+            "likely bright-timbre / harmonic-content difference vs "
+            "synth, NOT an octave error. Confirm with a +12/-12 variant "
+            "verify before shifting register.")
+    return {"mode_st": mode_st, "median_st": median_st,
+            "mode_share": round(mode_share, 3),
+            "distribution": distribution,
+            "distribution_str": distribution_str,
+            "octave_warning": octave_warning,
+            "octave_timbre_note": timbre_note,
+            "tuning_shift_warning": tuning_warning}
+
+
+def octave_assessment(avg_chroma: float, avg_oct_cqt: float,
+                      bar_shifts) -> tuple[str | None, str | None]:
+    """(octave_warning, timbre_note); see shift_assessment for the
+    mode/consistency gating (bar_shifts is the per-bar shift list)."""
+    result = shift_assessment(avg_chroma, avg_oct_cqt, bar_shifts)
+    return result["octave_warning"], result["octave_timbre_note"]
 
 
 def cmd_verify(args: argparse.Namespace) -> int:
@@ -2747,17 +2819,16 @@ def cmd_verify(args: argparse.Namespace) -> int:
     lag_warn = lag_warning(auto_lag_ms, warped=bool(beat_times))
     worst = sorted(scored_bars, key=lambda x: (x["octave_cqt_pct"] * 0.6 + x["chroma_pct"] * 0.4))[:5]
 
-    octave_warning, octave_timbre_note = (
-        octave_assessment(avg_chroma, avg_oct_cqt, avg_shift_st)
-        if scored_bars else (None, None))
-    tuning_shift_warning = None
-    if scored_bars and abs(avg_shift_st) >= 0.8 and not octave_warning:
-        # >=0.8, not >1.0: a clean +1 semitone tuning error fits shift
-        # exactly +1.0 and slipped past the old strict threshold.
-        tuning_shift_warning = (
-            f"Mean pitch shift {avg_shift_st:+.1f} st (reported, NOT compensated): "
-            "check tab tuning / capo / reference tuning."
-        )
+    # Shift warnings gate on the per-bar mode + >=60% consistency, not
+    # the mean (bimodal 0/-12 distributions make the mean meaningless;
+    # see shift_assessment). Active bars only: missing/extra bars carry
+    # a placeholder shift of 0 and would pollute the distribution.
+    shift_info = shift_assessment(
+        avg_chroma, avg_oct_cqt,
+        [b["pitch_shift_st"] for b in active_bars])
+    octave_warning = shift_info["octave_warning"]
+    octave_timbre_note = shift_info["octave_timbre_note"]
+    tuning_shift_warning = shift_info["tuning_shift_warning"]
 
     ab_info = None
     if args.ab_out:
@@ -2789,6 +2860,10 @@ def cmd_verify(args: argparse.Namespace) -> int:
         "overall_chroma_match_pct": avg_chroma,
         "overall_octave_cqt_pct": avg_oct_cqt,
         "mean_pitch_shift_st": avg_shift_st,
+        "pitch_shift_mode_st": shift_info["mode_st"],
+        "pitch_shift_median_st": shift_info["median_st"],
+        "pitch_shift_mode_share": shift_info["mode_share"],
+        "pitch_shift_distribution": shift_info["distribution"],
         "octave_warning": octave_warning,
         "octave_timbre_note": octave_timbre_note,
         "tuning_shift_warning": tuning_shift_warning,
@@ -2814,7 +2889,8 @@ def cmd_verify(args: argparse.Namespace) -> int:
         print(f"  Aligned Offset : {report['offset_sec']}s (auto-lag: {report['auto_lag_ms']} ms)")
         print(
             f"  Pitch/Chroma   : {avg_chroma}%  |  Octave-CQT (48-bin): {avg_oct_cqt}% "
-            f"(shift {avg_shift_st:+.1f} st)  |  Onset Corr: {avg_onset}"
+            f"(shift mode {shift_info['mode_st']} st, mean {avg_shift_st:+.1f} st; "
+            f"per-bar {shift_info['distribution_str'] or 'n/a'})  |  Onset Corr: {avg_onset}"
         )
         print(f"  Onset F1       : {onset_f1['f1']} (P {onset_f1['precision']} / R {onset_f1['recall']}, "
               f"peaks ref {onset_f1['ref_peaks']} syn {onset_f1['syn_peaks']}) | "
