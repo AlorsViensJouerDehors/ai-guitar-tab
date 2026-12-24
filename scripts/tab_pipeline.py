@@ -45,6 +45,9 @@ def main() -> int:
     parser.add_argument("--beats-per-bar", type=int, default=4)
     parser.add_argument("--tuning", default="standard")
     parser.add_argument("--capo", type=int, default=0)
+    parser.add_argument("--detune-cents", type=float, default=None,
+                        help="Source detune vs A440 in cents (see analyze [Detune] report); "
+                             "passed to transcription for resample correction. Never auto-applied")
     parser.add_argument("--instrument", default="electric_clean")
     parser.add_argument("--grid", type=int, default=16, choices=[8, 16])
     parser.add_argument("--multi-grid", action="store_true",
@@ -168,6 +171,8 @@ def main() -> int:
               f"side/mid={pan.get('side_to_mid_db')}dB "
               f"strong_windows={pan.get('strong_windows')} "
               f"-> --channel {channel}")
+    if args.detune_cents is not None:
+        tr_cmd += ["--detune-cents", str(args.detune_cents)]
     tr_cmd += ["--engine", args.engine, "--channel", channel]
     if args.weights:
         tr_cmd += ["--weights", args.weights]
@@ -196,6 +201,8 @@ def main() -> int:
             "--max-poly", "1",
             "--min-amp", "0.25",
         ]
+        if args.detune_cents is not None:
+            bass_cmd += ["--detune-cents", str(args.detune_cents)]
         run_step(bass_cmd, "2b/5 Bass Auto-Draft")
 
     # 3. Compile GP5

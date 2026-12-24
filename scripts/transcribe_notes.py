@@ -35,9 +35,10 @@ import soundfile as sf
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
 
-from audio_prep import (auto_channel_from_stereo, load_mono, load_stereo,
-                        parse_timestamp, stereo_pan_report,
-                        stereo_strong, stereo_window_report)
+from audio_prep import (apply_detune_correction, auto_channel_from_stereo,
+                        load_mono, load_stereo, parse_timestamp,
+                        stereo_pan_report, stereo_strong,
+                        stereo_window_report)
 import external_backend as eb
 from fretboard_solver import resolve_tuning, solve_fingering
 from gp_tool import QUARTER_TICKS, decompose_ticks_to_durations, duration_ticks
@@ -885,6 +886,11 @@ def main() -> int:
     parser.add_argument("--mix-other", help="Optional secondary stem (e.g. other.wav) to blend in")
     parser.add_argument("--mix-gain", type=float, default=0.45)
     parser.add_argument("--tuning", default="standard", help="Tuning name (standard, drop_d, eb_standard, bass_standard, etc.)")
+    parser.add_argument("--detune-cents", type=float, default=None,
+                        help="Source detune vs A440 in cents (e.g. 32 = 32c sharp, as reported by "
+                             "audio_prep analyze [Detune]); resample-corrects the audio before "
+                             "transcription and maps event times back to the original timeline. "
+                             "Never auto-applied from prep.json; 0 suppresses the prep detune warning")
     parser.add_argument("--capo", type=int, default=0)
     parser.add_argument("--instrument", default="electric_clean")
     parser.add_argument("--track-name", default="Guitar (Auto Draft)")
@@ -1006,7 +1012,26 @@ def main() -> int:
         channel_signals = {k: _blend(v) for k, v in channel_signals.items()}
         y = _blend(y)
 
-    clip_dur = len(y) / sr
+    # Detune: warn from prep.json, correct only on explicit opt-in.
+    # Correction varispeeds the signal, so event times from every engine
+    # are scaled back by time_scale below; bpm/offset/clip_dur stay in
+    # the original timeline.
+    detune_time_scale = 1.0
+    if args.detune_cents is None:
+        prep_det = prep.get("detune") or {}
+        if prep_det.get("warning"):
+            print(f"[transcribe] [!] DETUNE WARNING (from prep.json, not "
+                  f"auto-applied): {prep_det['warning']}", file=sys.stderr)
+    elif args.detune_cents != 0:
+        channel_signals = {
+            k: apply_detune_correction(v, sr, args.detune_cents)[0]
+            for k, v in channel_signals.items()}
+        y, detune_time_scale = apply_detune_correction(y, sr, args.detune_cents)
+        print(f"[transcribe] detune correction {args.detune_cents:+.0f}c applied "
+              f"(resample; event times x{detune_time_scale:.5f} back to "
+              "original timeline)", file=sys.stderr)
+
+    clip_dur = len(y) / sr * detune_time_scale
 
     # Frequency bounds derived from tuning
     open_pitches = resolve_tuning(args.tuning, capo=args.capo)
@@ -1033,6 +1058,12 @@ def main() -> int:
                     wav_tmp, args.engine, weights_path=args.weights,
                     instrument_filter=backend_instrument,
                     timeout_sec=args.external_timeout)
+        if detune_time_scale != 1.0:
+            for e in raw:
+                e["start"] = float(e["start"]) * detune_time_scale
+                e["end"] = float(e["end"]) * detune_time_scale
+                if "dur" in e:
+                    e["dur"] = max(0.02, e["end"] - e["start"])
         events = suppress_overtone_ghosts(raw, min_amp=args.min_amp)
         for e in events:
             e.setdefault("confidence", round(float(e.get("amp", 0.7)), 3))
@@ -1058,6 +1089,10 @@ def main() -> int:
             y, sr=sr, fmin=min_freq, fmax=max_freq,
             engine=args.f0_engine, crepe_model=args.crepe_model)
         f0_name = crepe_rep.get("engine", "crepe")
+        if detune_time_scale != 1.0:
+            for n in crepe_rep["notes"]:
+                n["start"] = round(float(n["start"]) * detune_time_scale, 3)
+                n["end"] = round(float(n["end"]) * detune_time_scale, 3)
         f0_events = [{
             "start": n["start"], "end": n["end"], "dur": max(0.02, n["end"] - n["start"]),
             "pitch": n["pitch"], "amp": n["conf"], "confidence": n["conf"],
@@ -1129,6 +1164,8 @@ def main() -> int:
                               "weights": args.weights,
                               "model_size": args.model_size,
                               "instrument_filter": backend_instrument}
+    if args.detune_cents:
+        summary["detune_cents_corrected"] = args.detune_cents
     if dual_gate is not None:
         summary["dual_guitar_gate"] = dual_gate
     if bass_guardrail is not None:

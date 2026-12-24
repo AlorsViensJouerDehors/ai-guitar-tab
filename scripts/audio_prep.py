@@ -468,6 +468,208 @@ def estimate_key(chroma_mean: np.ndarray) -> dict[str, Any]:
         "top_candidates": [{"key": k, "score": round(s, 3)} for s, k in scores[:4]],
     }
 
+# --- Global detune (cents vs A440) -------------------------------------
+# A guitar tuned ~0.43 st off A440 makes frame-based transcribers drop /
+# misplace most notes, and a naive auto-correction near the semitone
+# midpoint (+-50c) flips the correction direction (the reading is modulo
+# 100c: +56c sharp and -44c flat a semitone up are indistinguishable).
+# So: detect up front, warn at >=25c, never auto-correct; the user opts
+# in with transcribe --detune-cents. Measured on the two reference songs
+# (varispeed shifts of the guitar stems): spectral-peak KDE delta error
+# <=0.4c for |shift|<=40c, synthetic harmonic chords <=1c absolute;
+# librosa.estimate_tuning was up to 7c off and is not used. This is the
+# front-end (cents, pre-transcription) counterpart of verify's TUNING
+# SHIFT WARNING (semitones, post-tab, mode+>=60% gated): if a midpoint
+# correction chose the wrong semitone, TUNING is the arbiter.
+
+DETUNE_WARN_CENTS = 25.0
+DETUNE_AMBIGUOUS_CENTS = 40.0
+DETUNE_NOTE_CENTS = 15.0
+
+
+def wrap_cents(cents: float) -> float:
+    """Wrap a cents deviation to (-50, +50] (modulo one semitone)."""
+    w = (float(cents) + 50.0) % 100.0 - 50.0
+    return 50.0 if w == -50.0 else w
+
+
+def _detune_peak_kde(y: np.ndarray, sr: int) -> dict[str, Any] | None:
+    """STFT spectral peaks -> cents-deviation circular KDE peak.
+
+    Parabolic-interpolated local maxima (70-1600 Hz, loud frames) map to
+    their deviation from the nearest equal-tempered note; the weighted
+    KDE peak (period 100c, bw 7c) is the global detune. Confidence is
+    the weighted peak mass within +-12c; peak_runner is the peak /
+    best-score-at->=25c-away ratio (bimodal chorus / noise score low).
+    """
+    if y is None or len(y) < sr // 2 or not np.any(np.abs(y) > 1e-6):
+        return None
+    n_fft, hop = 8192, 2048
+    S = np.abs(librosa.stft(y, n_fft=n_fft, hop_length=hop, window="hann"))
+    freqs = librosa.fft_frequencies(sr=sr, n_fft=n_fft)
+    lo = int(np.searchsorted(freqs, 70.0))
+    hi = int(np.searchsorted(freqs, 1600.0))
+    frame_max = S.max(axis=0)
+    nz = frame_max[frame_max > 0]
+    if len(nz) == 0:
+        return None
+    loud = frame_max >= np.percentile(nz, 30)
+    logS = np.log(S + 1e-12)
+    devs: list[float] = []
+    weights: list[float] = []
+    for t in range(S.shape[1]):
+        if not loud[t]:
+            continue
+        col = S[lo:hi, t]
+        if col.max() <= 0:
+            continue
+        mid = col[1:-1]
+        idx = np.where((mid > col[:-2]) & (mid >= col[2:]) &
+                       (mid >= 0.08 * col.max()))[0] + 1
+        if len(idx) > 24:
+            idx = idx[np.argsort(col[idx])[-24:]]
+        for j in idx:
+            k = lo + int(j)
+            a, b, c = logS[k - 1, t], logS[k, t], logS[k + 1, t]
+            denom = a - 2 * b + c
+            delta = float(np.clip(0.5 * (a - c) / denom, -0.5, 0.5)) if denom else 0.0
+            f = (k + delta) * sr / n_fft
+            midi = 69.0 + 12.0 * np.log2(f / 440.0)
+            devs.append((midi - round(midi)) * 100.0)
+            weights.append(float(S[k, t]))
+    if len(devs) < 200:
+        return None
+    dev_arr = np.array(devs)
+    w = np.array(weights)
+    w = w / w.sum()
+    ds = np.arange(-50.0, 50.01, 0.5)
+    kappa = (100.0 / (2 * np.pi * 7.0)) ** 2
+    score = np.array([
+        float(np.sum(w * np.exp(kappa * (np.cos(2 * np.pi * (d - dev_arr) / 100.0) - 1))))
+        for d in ds])
+    i = int(np.argmax(score))
+    d = float(ds[i])
+    if 0 < i < len(ds) - 1:
+        a, b, c = score[i - 1], score[i], score[i + 1]
+        if a - 2 * b + c:
+            d += 0.5 * (a - c) / (a - 2 * b + c) * 0.5
+    dist = np.abs((dev_arr - d + 50.0) % 100.0 - 50.0)
+    far = np.abs((ds - d + 50.0) % 100.0 - 50.0) >= 25.0
+    runner = float(score[far].max()) if far.any() else 0.0
+    return {"cents": wrap_cents(d),
+            "confidence": round(float(w[dist <= 12].sum()), 3),
+            "peak_runner": round(float(score[i]) / (runner + 1e-12), 3),
+            "n_peaks": int(len(dev_arr))}
+
+
+def _detune_cqt_fold(y: np.ndarray, sr: int) -> float | None:
+    """Cross-check: 60-bin/octave CQT energy folded modulo 100c.
+
+    Independent of the peak KDE (different bias: harmonic profile vs
+    peak picking); agreement within ~5c on both reference songs.
+    """
+    try:
+        C = np.abs(librosa.cqt(y, sr=sr, hop_length=1024,
+                               fmin=librosa.note_to_hz("E2"),
+                               n_bins=240, bins_per_octave=60))
+    except Exception:
+        return None
+    fe = C.sum(axis=0)
+    if not np.any(fe > 0):
+        return None
+    C = C[:, fe >= np.percentile(fe[fe > 0], 40)]
+    Cn = C / (C.sum(axis=0, keepdims=True) + 1e-12)
+    w = (Cn ** 2).mean(axis=1)
+    offs = (np.arange(len(w)) * 20.0) % 100.0
+    uniq: dict[float, float] = {}
+    for o, wi in zip(offs, w):
+        uniq[float(o)] = uniq.get(float(o), 0.0) + float(wi)
+    o_arr = np.array(sorted(uniq))
+    w_arr = np.array([uniq[o] for o in o_arr])
+    ds = np.arange(-50.0, 50.01, 0.5)
+    score = np.cos(np.pi * (o_arr[None, :] - ds[:, None]) / 100.0) ** 2 @ w_arr
+    return wrap_cents(float(ds[int(np.argmax(score))]))
+
+
+def detune_assessment(cents: float | None, confidence: float,
+                      peak_runner: float) -> dict[str, Any]:
+    """Level + terminal warning text for a detune reading.
+
+    Reliable = peak mass >=0.40 and peak_runner >=1.8 (reference stems
+    0.52-0.71 / >=3.0; white noise 0.27 / 1.1; wide chorus 0.47 / 1.4).
+    Unreliable readings never warn. |cents|>=40 is the semitone-midpoint
+    ambiguity zone: warn, but do not suggest a correction direction.
+    """
+    if cents is None or confidence < 0.40 or peak_runner < 1.8:
+        return {"level": "unreliable", "warning": None, "note": None}
+    a = abs(cents)
+    direction = "sharp" if cents > 0 else "flat"
+    if a >= DETUNE_AMBIGUOUS_CENTS:
+        return {"level": "ambiguous", "note": None, "warning": (
+            f"Global detune {cents:+.0f} cents ({direction}) is near the "
+            "semitone midpoint (+-50c): the reading is modulo 100c, so "
+            f"{cents:+.0f}c and {cents - 100 * (1 if cents > 0 else -1):+.0f}c "
+            "a semitone away are indistinguishable and auto-correction "
+            "could flip direction. Check the actual tuning/capo first; "
+            "if you correct with --detune-cents, let verify's TUNING "
+            "SHIFT WARNING arbitrate the semitone (mode +-1 st in >=60% "
+            "of bars means flip the correction by 100c).")}
+    if a >= DETUNE_WARN_CENTS:
+        return {"level": "warning", "note": None, "warning": (
+            f"Global detune {cents:+.0f} cents ({direction} vs A440): "
+            "transcribers drop/misplace notes at this offset. Re-run "
+            f"transcription with --detune-cents {cents:.0f} to resample-"
+            "correct before note detection (reported, NOT auto-applied).")}
+    if a >= DETUNE_NOTE_CENTS:
+        return {"level": "note", "warning": None, "note": (
+            f"Global detune {cents:+.0f} cents ({direction} vs A440); "
+            "below the 25c warning threshold, no correction suggested.")}
+    return {"level": "ok", "warning": None, "note": None}
+
+
+def estimate_detune(y: np.ndarray, sr: int = 22050) -> dict[str, Any]:
+    """Global detune of a mono signal: peak-KDE primary + CQT check."""
+    primary = _detune_peak_kde(y, sr)
+    if primary is None:
+        return {"cents": None, "confidence": 0.0, "peak_runner": 0.0,
+                "n_peaks": 0, "cqt_cents": None, "method_agreement_cents": None,
+                "level": "unreliable", "warning": None, "note": None}
+    cqt = _detune_cqt_fold(y, sr)
+    agree = (round(abs(wrap_cents(primary["cents"] - cqt)), 1)
+             if cqt is not None else None)
+    assess = detune_assessment(primary["cents"], primary["confidence"],
+                               primary["peak_runner"])
+    return {"cents": round(primary["cents"], 1),
+            "confidence": primary["confidence"],
+            "peak_runner": primary["peak_runner"],
+            "n_peaks": primary["n_peaks"],
+            "cqt_cents": round(cqt, 1) if cqt is not None else None,
+            "method_agreement_cents": agree,
+            **assess}
+
+
+def apply_detune_correction(y: np.ndarray, sr: int,
+                            detune_cents: float) -> tuple[np.ndarray, float]:
+    """Resample-correct a signal that is `detune_cents` off A440.
+
+    Varispeed (soxr): pitch shifts by -detune_cents, duration scales by
+    1/ratio. Returns (corrected, time_scale) where an event at t in the
+    corrected signal sits at t * time_scale in the original timeline
+    (ratio = 2**(-detune_cents/1200); verified with an impulse test).
+    |detune_cents| may reach 100 so a midpoint flip (estimate -44c ->
+    correct as +56c) is expressible; beyond that use --tuning/capo.
+    """
+    if not -100.0 <= detune_cents <= 100.0:
+        raise ValueError(
+            f"--detune-cents {detune_cents} out of range [-100, 100]; "
+            "a whole-semitone offset is a tuning/capo choice, not detune")
+    if detune_cents == 0:
+        return y, 1.0
+    ratio = 2.0 ** (-float(detune_cents) / 1200.0)
+    corrected = librosa.resample(y, orig_sr=sr, target_sr=sr / ratio,
+                                 res_type="soxr_hq").astype(np.float32)
+    return corrected, ratio
+
 
 def build_chord_templates() -> tuple[list[str], np.ndarray]:
     """Build 12-dim chroma templates for Major, Minor, and Power (5) chords."""
@@ -1034,7 +1236,7 @@ def energy_mean_db(db_values: list[float]) -> float:
 
 # Bump when analyze output semantics change (phrase features, grid
 # fitting, ...) so stale prep reports are never silently reused.
-PREP_CACHE_VERSION = 4  # beat grid: auto=cross-check, octave correction, inlier jitter
+PREP_CACHE_VERSION = 5  # + detune estimate in prep report
 
 
 def _file_fingerprint(path: Path) -> list:
@@ -1260,6 +1462,17 @@ def analyze_song(
     elif lowest_midi < 38:
         tuning_hint = f"Possible Downtuned (lowest MIDI {lowest_midi}, {librosa.midi_to_note(lowest_midi)})"
 
+    # Global detune (cents vs A440) on the guitar stem (mix fallback):
+    # front-end counterpart of verify's TUNING warning; warn-only here,
+    # correction is opt-in via transcribe --detune-cents. Bass is a
+    # cross-check only (it can sit a few cents off the guitar).
+    detune = estimate_detune(guitar_mono, sr=sr)
+    detune["source"] = "guitar_stem" if "guitar" in stems else "mix"
+    if bass_mono is not None:
+        bass_det = estimate_detune(bass_mono[: len(guitar_mono)], sr=sr)
+        detune["bass_cents"] = bass_det["cents"]
+        detune["bass_confidence"] = bass_det["confidence"]
+
     # Per-bar analysis: chords, RMS of guitar/other/bass/drums, and 4-bar phrase clustering
     chord_names, chord_mat = build_chord_templates()
     bar_dur = grid["bar_dur_sec"]
@@ -1380,6 +1593,7 @@ def analyze_song(
         "lowest_guitar_midi": lowest_midi,
         "lowest_guitar_note": librosa.midi_to_note(lowest_midi),
         "tuning_hint": tuning_hint,
+        "detune": detune,
         "other_bleed_warning": other_bleed_warning,
         "phrases_4bar": phrases,
         "bars": bars_summary,
@@ -1405,6 +1619,16 @@ def print_prep_report(rep: dict[str, Any]) -> None:
     )
     print(f"[Key & Tuning] Key: {k['best_key']} (r={k['confidence']}) | Top: {[c['key'] for c in k['top_candidates']]}")
     print(f"               Lowest guitar note: {rep['lowest_guitar_note']} (MIDI {rep['lowest_guitar_midi']}) -> {rep['tuning_hint']}")
+    det = rep.get("detune") or {}
+    if det.get("cents") is not None:
+        bass_txt = (f", bass {det['bass_cents']:+.0f}c"
+                    if det.get("bass_cents") is not None else "")
+        print(f"[Detune] {det['cents']:+.0f} cents vs A440 ({det.get('source', 'guitar_stem')}, "
+              f"conf {det.get('confidence')}, CQT check {det.get('cqt_cents')}c{bass_txt})")
+        if det.get("warning"):
+            print(f"  [!] DETUNE WARNING: {det['warning']}")
+        elif det.get("note"):
+            print(f"  [i] {det['note']}")
     st = rep.get("stereo_guitar", {})
     if st.get("channels") == 2:
         print(f"[Stereo] L {st['rms_left_db']}dB R {st['rms_right_db']}dB balance {st['balance_db']}dB corr {st['lr_correlation']} side/mid {st['side_to_mid_db']}dB -> {st['hint']}")

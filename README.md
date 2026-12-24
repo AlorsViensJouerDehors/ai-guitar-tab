@@ -109,7 +109,7 @@ Perturbation tests on our own material are blunt about this: 5–10% wrong pitch
 | `onset_f1` (precision/recall) | Extra / missing attacks | Precision low = tab invents attacks; recall low = attacks missing; both `>=0.8` with mediocre Chroma = rhythm right, pitches wrong |
 | `roll_f1` | Pitch+time occupancy | Frame-level complement to Chroma; low roll + high Chroma = right notes, wrong placement/duration |
 | Active-only vs. headline | Whole missing/extra bars | Headline low + active-only high = check `missing_bars`/`extra_bars`, not uniformly wrong notes. Silent bars are excluded, never scored 0 |
-| Lag / tuning warnings | Alignment & tuning drift | `\|lag\| > 100ms` raises LAG WARNING (compare `onset_corr_zerolag` vs `onset_corr`); a per-bar shift mode of exactly `+-1` st in >=60% of bars raises TUNING SHIFT WARNING (distribution reported, never silently compensated) |
+| Lag / tuning / detune warnings | Alignment & tuning drift | `\|lag\| > 100ms` raises LAG WARNING (compare `onset_corr_zerolag` vs `onset_corr`); a per-bar shift mode of exactly `+-1` st in >=60% of bars raises TUNING SHIFT WARNING (distribution reported, never silently compensated); `analyze` also reports global detune in cents vs A440 (spectral-peak KDE + CQT cross-check) and warns at >=25c — correct opt-in with `transcribe --detune-cents <cents>` (resample, event times mapped back), never auto-applied, and >=40c is the semitone-midpoint ambiguity zone where TUNING arbitrates the semitone |
 
 The stereo L/R A/B listen remains mandatory. Metrics filter out bad tabs cheaply; ears decide.
 

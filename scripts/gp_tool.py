@@ -2615,7 +2615,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
         offset_sec = float(args.offset)
     # Load reference audio using audio_prep's robust loader
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from audio_prep import load_mono
+    from audio_prep import estimate_detune, load_mono
 
     ref_full, _ = load_mono(ref_path, sr=sr)
     beat_times = _load_beat_times(getattr(args, "beat_times", None))
@@ -2830,6 +2830,18 @@ def cmd_verify(args: argparse.Namespace) -> int:
     octave_timbre_note = shift_info["octave_timbre_note"]
     tuning_shift_warning = shift_info["tuning_shift_warning"]
 
+    # Front-end detune of the reference itself (cents): a >=25c detuned
+    # ref depresses chroma/OctCQT against the ET synth even with every
+    # note right, and TUNING above only fires on a consistent +-1 st
+    # mode (e.g. a midpoint detune correction that chose the wrong
+    # semitone). Report both; never compensate either. Best-effort:
+    # verify must not fail because the detune estimate did.
+    try:
+        ref_detune = estimate_detune(ref, sr=sr)
+    except Exception:
+        ref_detune = {"cents": None, "level": "unreliable",
+                      "warning": None, "note": None}
+
     ab_info = None
     if args.ab_out:
         # RMS normalize both channels and pan: Left = Original Guitar, Right = Rendered GP5
@@ -2867,6 +2879,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
         "octave_warning": octave_warning,
         "octave_timbre_note": octave_timbre_note,
         "tuning_shift_warning": tuning_shift_warning,
+        "ref_detune": ref_detune,
         "silent_excluded_bars": silent_bars,
         "scored_bar_count": len(scored_bars),
         "overall_onset_corr": avg_onset,
@@ -2906,6 +2919,10 @@ def cmd_verify(args: argparse.Namespace) -> int:
             print(f"  [i] Octave-CQT gap note: {octave_timbre_note}")
         if tuning_shift_warning:
             print(f"  [!] TUNING SHIFT WARNING: {tuning_shift_warning}")
+        if ref_detune.get("warning"):
+            print(f"  [!] DETUNE WARNING (reference audio): {ref_detune['warning']}")
+        elif ref_detune.get("note"):
+            print(f"  [i] Reference detune: {ref_detune['note']}")
         if silent_bars:
             print(f"  Silent bars excluded from scoring: {silent_bars}")
         print(f"  Lowest-Scoring Bars (inspect first!):")
