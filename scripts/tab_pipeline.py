@@ -52,10 +52,15 @@ def main() -> int:
     parser.add_argument("--frame-th", type=float, default=0.35)
     parser.add_argument("--min-amp", type=float, default=0.22)
     parser.add_argument("--max-poly", type=int, default=4)
-    parser.add_argument("--crepe", action="store_true", help="Run TorchCREPE (full) and fuse into draft via confidence fusion")
+    parser.add_argument("--f0", action="store_true", help="Run monophonic F0 tracker (SwiftF0 default) and fuse into draft")
+    parser.add_argument("--f0-engine", default="auto", choices=["auto", "swiftf0", "crepe"])
+    parser.add_argument("--crepe", action="store_true", help="Legacy alias for --f0")
     parser.add_argument("--crepe-model", default="full", choices=["tiny", "small", "medium", "large", "full"])
     parser.add_argument("--engine", default="basic-pitch", choices=["basic-pitch", "muscriptor", "external"])
-    parser.add_argument("--channel", default="mono", choices=["mono", "left", "right", "mid", "side"])
+    parser.add_argument("--channel", default="auto",
+                        choices=["mono", "left", "right", "mid", "side", "both", "auto"],
+                        help="auto (default): transcribe L+R separately and merge when the guitar stem "
+                             "shows strong stereo separation (hard-panned dual guitars), else mono")
     parser.add_argument("--dynamic-beats", action="store_true",
                         help="Verify with tracked beat_times (piecewise-linear alignment)")
     parser.add_argument("--verify-bars", default="1-16", help="Bar range for A/B preview & verification (default: 1-16)")
@@ -108,9 +113,20 @@ def main() -> int:
         tr_cmd += ["--prefer-pos", str(args.prefer_pos)]
     if args.mix_other_gain > 0 and other_wav and Path(other_wav).exists():
         tr_cmd += ["--mix-other", str(other_wav), "--mix-gain", str(args.mix_other_gain)]
-    tr_cmd += ["--engine", args.engine, "--channel", args.channel]
-    if args.crepe:
-        tr_cmd += ["--crepe", "--crepe-model", args.crepe_model, "--crepe-out", str(out_dir / "lead_crepe.json")]
+    channel = args.channel
+    if channel == "auto":
+        pan = prep.get("stereo_guitar", {})
+        strong = (pan.get("channels") == 2
+                  and (pan.get("lr_correlation", 1.0) < 0.6
+                       or pan.get("side_to_mid_db", -99) > -6.0))
+        channel = "both" if strong else "mono"
+        print(f"[pipeline] stereo_guitar corr={pan.get('lr_correlation')} "
+              f"side/mid={pan.get('side_to_mid_db')}dB -> --channel {channel}")
+    tr_cmd += ["--engine", args.engine, "--channel", channel]
+    if args.crepe or args.f0:
+        tr_cmd += ["--f0", "--f0-engine", args.f0_engine,
+                   "--crepe-model", args.crepe_model,
+                   "--crepe-out", str(out_dir / "lead_f0.json")]
     run_step(tr_cmd, "2/5 AI Transcription (Basic Pitch ONNX + Fretboard DP)")
 
     # Optional Bass auto-draft

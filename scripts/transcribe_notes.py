@@ -35,7 +35,7 @@ import soundfile as sf
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
 
-from audio_prep import load_mono, load_stereo, parse_timestamp
+from audio_prep import load_mono, load_stereo, parse_timestamp, stereo_pan_report
 from fretboard_solver import resolve_tuning, solve_fingering
 from gp_tool import QUARTER_TICKS, decompose_ticks_to_durations, duration_ticks
 
@@ -135,6 +135,101 @@ def suppress_overtone_ghosts(
     return kept
 
 
+def segment_f0_notes(f0: np.ndarray, conf: np.ndarray,
+                     times: np.ndarray) -> list[dict[str, Any]]:
+    """Segment a monophonic F0 track into notes (conf>0.45 voiced,
+    >0.65 st jump closes a segment, >=60ms minimum). Shared by the
+    SwiftF0 and TorchCREPE engines so both fuse identically."""
+    midi_cont = np.where(conf > 0.45,
+                         69.0 + 12.0 * np.log2(np.maximum(f0, 1.0) / 440.0),
+                         np.nan)
+    notes: list[dict[str, Any]] = []
+
+    def close(seg_start: int, i: int) -> None:
+        if times[i] - times[seg_start] < 0.06:
+            return
+        seg_vals = midi_cont[seg_start:i]
+        base_m = int(round(float(np.nanmedian(
+            seg_vals[: max(2, len(seg_vals) // 3)]))))
+        peak_dev = float(np.nanmax(seg_vals) - base_m)
+        notes.append({
+            "start": round(float(times[seg_start]), 3),
+            "end": round(float(times[i]), 3),
+            "pitch": base_m,
+            "note": midi_to_name(base_m),
+            "bend_semis": round(peak_dev, 2) if peak_dev >= 0.65 else 0.0,
+            "conf": round(float(np.mean(conf[seg_start:i])), 2),
+        })
+
+    in_seg = False
+    seg_start = 0
+    for i in range(len(midi_cont)):
+        val = midi_cont[i]
+        if not np.isnan(val):
+            if not in_seg:
+                in_seg, seg_start = True, i
+            elif abs(val - float(np.nanmedian(midi_cont[seg_start:i]))) > 0.65:
+                close(seg_start, i)
+                seg_start = i
+        elif in_seg:
+            close(seg_start, i)
+            in_seg = False
+    if in_seg and len(midi_cont):
+        close(seg_start, len(midi_cont) - 1)
+    return notes
+
+
+def analyze_lead_with_swiftf0(
+    audio_mono: np.ndarray,
+    sr: int,
+    fmin: float = 80.0,
+    fmax: float = 1200.0,
+) -> dict[str, Any]:
+    """SwiftF0 monophonic pitch tracker (MIT, 132KB ONNX, RTF ~0.1 on CPU).
+
+    Optional dependency, lazily imported: ``pip install swift-f0``
+    (needs onnxruntime; non-16k input is resampled here with librosa so
+    the soxr extra is not required). Raises ImportError when absent so
+    the caller can fall back to TorchCREPE.
+    """
+    from swift_f0 import SwiftF0  # lazy optional dependency
+
+    target_sr = 16000
+    y = (librosa.resample(audio_mono, orig_sr=sr, target_sr=target_sr)
+         if sr != target_sr else audio_mono)
+    result = SwiftF0().detect(np.asarray(y, dtype=np.float32), target_sr,
+                              fmin=fmin, fmax=fmax)
+    f0 = np.asarray(result.pitch_hz, dtype=np.float64)
+    conf = np.asarray(result.confidence, dtype=np.float64)
+    times = np.asarray(result.timestamps, dtype=np.float64)
+    notes = segment_f0_notes(f0, conf, times)
+    return {"device": "cpu", "model": "swiftf0", "engine": "swiftf0",
+            "note_count": len(notes), "notes": notes}
+
+
+def analyze_lead_f0(audio_mono: np.ndarray, sr: int, fmin: float = 80.0,
+                    fmax: float = 1200.0, engine: str = "auto",
+                    crepe_model: str = "full") -> dict[str, Any]:
+    """Run the monophonic F0 engine. ``auto`` (default) prefers SwiftF0
+    (tiny/fast/calibrated confidence) and falls back to TorchCREPE when
+    swift-f0 is not installed; the report records which engine ran."""
+    if engine in ("auto", "swiftf0"):
+        try:
+            return analyze_lead_with_swiftf0(audio_mono, sr, fmin=fmin, fmax=fmax)
+        except ImportError:
+            if engine == "swiftf0":
+                raise RuntimeError(
+                    "swift-f0 not installed: `pip install swift-f0` "
+                    "(MIT, 132KB model), or use --f0-engine crepe/auto.")
+    rep = analyze_lead_with_torchcrepe(audio_mono, sr, fmin=fmin, fmax=fmax,
+                                       model=crepe_model)
+    rep["engine"] = "crepe"
+    if engine == "auto":
+        rep["fallback_from"] = "swiftf0 (not installed)"
+    return rep
+
+
+
 def analyze_lead_with_torchcrepe(
     audio_mono: np.ndarray,
     sr: int,
@@ -148,6 +243,8 @@ def analyze_lead_with_torchcrepe(
     import torchcrepe
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
+    # batch_size=1024 OOM-killed a 28s clip on CPU (6GB); scale by device.
+    batch_size = 1024 if device == "cuda" else 32
     target_sr = 16000
     y = librosa.resample(audio_mono, orig_sr=sr, target_sr=target_sr) if sr != target_sr else audio_mono
     hop_length = int(round(target_sr * hop_ms / 1000.0))
@@ -160,7 +257,7 @@ def analyze_lead_with_torchcrepe(
         fmin=fmin,
         fmax=fmax,
         model=model,
-        batch_size=1024,
+        batch_size=batch_size,
         device=device,
         return_periodicity=True,
     )
@@ -168,50 +265,7 @@ def analyze_lead_with_torchcrepe(
     conf = periodicity.squeeze(0).cpu().numpy()
     times = np.arange(len(f0)) * (hop_length / target_sr)
 
-    # Segment voiced regions into discrete monophonic pitch notes with bend detection
-    midi_cont = np.where(conf > 0.45, 69.0 + 12.0 * np.log2(np.maximum(f0, 1.0) / 440.0), np.nan)
-    notes: list[dict[str, Any]] = []
-    in_seg = False
-    seg_start = 0
-    for i in range(len(midi_cont)):
-        val = midi_cont[i]
-        if not np.isnan(val):
-            if not in_seg:
-                in_seg = True
-                seg_start = i
-            else:
-                prev_med = float(np.nanmedian(midi_cont[seg_start:i]))
-                if abs(val - prev_med) > 0.65:
-                    # Pitch change -> close previous segment if >= 60ms
-                    if (times[i] - times[seg_start]) >= 0.06:
-                        seg_vals = midi_cont[seg_start:i]
-                        base_m = int(round(float(np.nanmedian(seg_vals[: max(2, len(seg_vals) // 3)]))))
-                        peak_dev = float(np.nanmax(seg_vals) - base_m)
-                        notes.append({
-                            "start": round(float(times[seg_start]), 3),
-                            "end": round(float(times[i]), 3),
-                            "pitch": base_m,
-                            "note": midi_to_name(base_m),
-                            "bend_semis": round(peak_dev, 2) if peak_dev >= 0.65 else 0.0,
-                            "conf": round(float(np.mean(conf[seg_start:i])), 2),
-                        })
-                    seg_start = i
-        else:
-            if in_seg:
-                if (times[i] - times[seg_start]) >= 0.06:
-                    seg_vals = midi_cont[seg_start:i]
-                    base_m = int(round(float(np.nanmedian(seg_vals[: max(2, len(seg_vals) // 3)]))))
-                    peak_dev = float(np.nanmax(seg_vals) - base_m)
-                    notes.append({
-                        "start": round(float(times[seg_start]), 3),
-                        "end": round(float(times[i]), 3),
-                        "pitch": base_m,
-                        "note": midi_to_name(base_m),
-                        "bend_semis": round(peak_dev, 2) if peak_dev >= 0.65 else 0.0,
-                        "conf": round(float(np.mean(conf[seg_start:i])), 2),
-                    })
-                in_seg = False
-
+    notes = segment_f0_notes(f0, conf, times)
     return {"device": device, "model": model, "note_count": len(notes), "notes": notes}
 
 
@@ -219,7 +273,7 @@ def analyze_lead_with_torchcrepe(
 def fuse_engine_events(
     sources: dict[str, list[dict[str, Any]]],
     weights: dict[str, float] | None = None,
-    single_source_min_conf: float = 0.55,
+    single_source_min_conf: float = 0.35,
 ) -> list[dict[str, Any]]:
     """Confidence fusion across transcription engines.
 
@@ -255,14 +309,22 @@ def fuse_engine_events(
     for cl in clusters:
         srcs = sorted({c["_src"] for c in cl})
         wsum = sum(c["_w"] for c in cl)
-        conf = sum(c["_conf"] * c["_w"] for c in cl) / max(wsum, 1e-9)
+        if wsum > 0:
+            conf = sum(c["_conf"] * c["_w"] for c in cl) / wsum
+            start = float(np.average([c["start"] for c in cl],
+                                     weights=[c["_w"] for c in cl]))
+        else:
+            # All-zero weights used to crash (ZeroDivisionError in
+            # np.average); fall back to unweighted means.
+            conf = float(np.mean([c["_conf"] for c in cl]))
+            start = float(np.mean([c["start"] for c in cl]))
         if len(srcs) >= 2:
             conf = min(1.0, conf + 0.18 * (len(srcs) - 1))
         elif conf < single_source_min_conf:
             continue
         base = max(cl, key=lambda c: c["_w"] * c["_conf"])
         merged = {k: v for k, v in base.items() if not k.startswith("_")}
-        merged["start"] = float(np.average([c["start"] for c in cl], weights=[c["_w"] for c in cl]))
+        merged["start"] = start
         merged["end"] = float(max(c["end"] for c in cl))
         merged["dur"] = max(0.02, merged["end"] - merged["start"])
         merged["amp"] = float(max(c.get("amp", c["_conf"]) for c in cl))
@@ -271,6 +333,105 @@ def fuse_engine_events(
         out.append(merged)
     out.sort(key=lambda x: (x["start"], x["pitch"]))
     return out
+
+
+
+def merge_channel_events(left: list[dict[str, Any]],
+                         right: list[dict[str, Any]],
+                         tol_sec: float = 0.06) -> list[dict[str, Any]]:
+    """Union of per-channel (L/R) transcriptions with dedupe.
+
+    Hard-panned dual guitars collapse in a mono mix (Chorus2 of ruchang:
+    mono F1 0.571 vs L-union-R 0.850). Same-pitch onsets within ``tol_sec``
+    across channels are the same note: keep the stronger detection, widen
+    the span, and tag sources. Channel-exclusive notes all survive.
+    """
+    tagged = ([{**e, "_chan": "left"} for e in left]
+              + [{**e, "_chan": "right"} for e in right])
+    tagged.sort(key=lambda x: (x["start"], x["pitch"]))
+    merged: list[dict[str, Any]] = []
+    for ev in tagged:
+        dup = None
+        for cand in reversed(merged[-32:]):
+            if (cand["pitch"] == ev["pitch"]
+                    and abs(cand["start"] - ev["start"]) <= tol_sec
+                    and ev["_chan"] not in cand.get("channels", [])):
+                dup = cand
+                break
+        if dup is None:
+            out = {k: v for k, v in ev.items() if not k.startswith("_")}
+            out["channels"] = [ev["_chan"]]
+            merged.append(out)
+        else:
+            dup["channels"] = sorted(set(dup["channels"]) | {ev["_chan"]})
+            dup["end"] = max(dup["end"], ev["end"])
+            dup["dur"] = max(0.02, dup["end"] - dup["start"])
+            if ev.get("amp", 0) > dup.get("amp", 0):
+                dup["amp"] = ev["amp"]
+                dup["confidence"] = max(float(dup.get("confidence", 0)),
+                                        float(ev.get("confidence", ev["amp"])))
+                dup["bend_semis"] = max(float(dup.get("bend_semis", 0)),
+                                        float(ev.get("bend_semis", 0)))
+    merged.sort(key=lambda x: (x["start"], x["pitch"]))
+    return merged
+
+
+def dual_guitar_gate(left: list[dict[str, Any]], right: list[dict[str, Any]],
+                     bpm: float, offset_sec: float,
+                     beats_per_bar: int = 4) -> dict[str, Any]:
+    """Suggest (not force) a two-guitar split from per-channel note maps.
+
+    Per 4-bar window: fire when exclusive_frac >= 0.45 (channels mostly
+    play different notes) AND union density >= 12 notes/bar. On ruchang
+    this fired only on Chorus2 (81-96), zero false splits; treat as a
+    hint to split into two tracks, calibrated on one song so far.
+    """
+    beat_dur = 60.0 / bpm
+
+    def window_of(e: dict[str, Any]) -> int | None:
+        rel_beats = (e["start"] - offset_sec) / beat_dur
+        if rel_beats < -0.5:
+            return None
+        return int(rel_beats // beats_per_bar) // 4
+
+    # Shared = same-pitch onsets matched across channels within 60ms
+    # (raw onsets jitter across 16th-slot boundaries, so exact slot
+    # identity would inflate exclusivity and false-fire the gate).
+    windows = []
+    all_windows = sorted({w for e in left + right
+                          if (w := window_of(e)) is not None})
+    for w in all_windows:
+        lw = sorted([e for e in left if window_of(e) == w],
+                    key=lambda e: e["start"])
+        rw = sorted([e for e in right if window_of(e) == w],
+                    key=lambda e: e["start"])
+        used: set[int] = set()
+        shared = 0
+        for e in lw:
+            for j, o in enumerate(rw):
+                if (j not in used and o["pitch"] == e["pitch"]
+                        and abs(o["start"] - e["start"]) <= 0.06):
+                    used.add(j)
+                    shared += 1
+                    break
+        union = len(lw) + len(rw) - shared
+        excl = 1.0 - shared / max(1, union)
+        dens = union / 4.0
+        windows.append({
+            "bars": f"{w * 4 + 1}-{w * 4 + 4}",
+            "exclusive_frac": round(excl, 3),
+            "notes_per_bar": round(dens, 1),
+            "split_suggested": bool(excl >= 0.45 and dens >= 12),
+        })
+    return {
+        "windows": windows,
+        "split_suggested_bars": [w["bars"] for w in windows
+                                 if w["split_suggested"]],
+        "hint": ("dual-guitar split suggested for bars "
+                 + ", ".join(w["bars"] for w in windows if w["split_suggested"])
+                 if any(w["split_suggested"] for w in windows)
+                 else "no dual-guitar split suggested"),
+    }
 
 
 def run_external_transcriber(wav_path: Path, engine: str) -> list[dict[str, Any]]:
@@ -507,16 +668,24 @@ def main() -> int:
     parser.add_argument("--max-poly", type=int, default=4, help="Max simultaneous notes per beat slot (default: 4)")
     parser.add_argument("--prefer-pos", type=float, help="Target fret position bias for fretboard solver")
     parser.add_argument("--no-open", action="store_true", help="Disable open-string preference")
-    parser.add_argument("--crepe", action="store_true", help="Run TorchCREPE and fuse its notes into the draft (confidence fusion)")
+    parser.add_argument("--f0", action="store_true",
+                        help="Run monophonic F0 tracker (SwiftF0 default) and fuse its notes into the draft")
+    parser.add_argument("--f0-engine", default="auto", choices=["auto", "swiftf0", "crepe"],
+                        help="F0 engine: auto = SwiftF0 if installed else TorchCREPE (default auto)")
+    parser.add_argument("--crepe", action="store_true",
+                        help="Legacy alias for --f0 (engine still chosen by --f0-engine)")
     parser.add_argument("--crepe-model", default="full", choices=["tiny", "small", "medium", "large", "full"],
                         help="TorchCREPE model size (default full; tiny is fastest/lowest accuracy)")
     parser.add_argument("--engine", default="basic-pitch", choices=["basic-pitch", "muscriptor", "external"],
                         help="Transcription backend (muscriptor/external are user-installed, no bundled weights/code)")
-    parser.add_argument("--channel", default="mono", choices=["mono", "left", "right", "mid", "side"],
-                        help="Stereo channel selection for hard-panned dual guitars")
-    parser.add_argument("--fusion-single-min-conf", type=float, default=0.55,
-                        help="Min confidence for single-engine events to survive fusion")
-    parser.add_argument("--crepe-out", help="Optional JSON path for TorchCREPE lead contour report")
+    parser.add_argument("--channel", default="mono",
+                        choices=["mono", "left", "right", "mid", "side", "both", "auto"],
+                        help="Stereo channel: both = transcribe L and R separately and merge/dedupe "
+                             "(hard-panned dual guitars); auto = both when stereo separation is strong, else mono")
+    parser.add_argument("--fusion-single-min-conf", type=float, default=0.35,
+                        help="Min confidence for single-engine events to survive fusion (default 0.35; "
+                             "0.55 deleted whole passages since Basic Pitch amp median is ~0.5)")
+    parser.add_argument("--crepe-out", help="Optional JSON path for F0 lead contour report")
     parser.add_argument("--raw-events-out", help="Optional JSON path for raw cleaned note events")
     args = parser.parse_args()
 
@@ -533,20 +702,42 @@ def main() -> int:
     end_sec = parse_timestamp(args.end)
 
     sr = 22050
-    if args.channel == "mono":
+    channel_mode = args.channel
+    stereo = None
+    if channel_mode == "mono":
         y, _ = load_mono(src, sr=sr, start=start_sec, end=end_sec)
+        channel_signals = {"mono": y}
     else:
         stereo, _ = load_stereo(src, sr=sr, start=start_sec, end=end_sec)
-        y = {"left": stereo[0], "right": stereo[1],
-             "mid": 0.5 * (stereo[0] + stereo[1]),
-             "side": 0.5 * (stereo[0] - stereo[1])}[args.channel].astype(np.float32)
+        if channel_mode == "auto":
+            pan = stereo_pan_report(stereo, sr)
+            strong = (pan.get("channels") == 2
+                      and (pan.get("lr_correlation", 1.0) < 0.6
+                           or pan.get("side_to_mid_db", -99) > -6.0))
+            channel_mode = "both" if strong else "mono"
+        if channel_mode == "both":
+            channel_signals = {"left": stereo[0].astype(np.float32),
+                               "right": stereo[1].astype(np.float32)}
+            y = (0.5 * (stereo[0] + stereo[1])).astype(np.float32)
+        elif channel_mode == "mono":
+            y = (0.5 * (stereo[0] + stereo[1])).astype(np.float32)
+            channel_signals = {"mono": y}
+        else:
+            y = {"left": stereo[0], "right": stereo[1],
+                 "mid": 0.5 * (stereo[0] + stereo[1]),
+                 "side": 0.5 * (stereo[0] - stereo[1])}[channel_mode].astype(np.float32)
+            channel_signals = {channel_mode: y}
     if args.mix_other:
         y2, _ = load_mono(Path(args.mix_other), sr=sr, start=start_sec, end=end_sec)
-        m = min(len(y), len(y2))
-        y = y[:m] + float(args.mix_gain) * y2[:m]
-        peak = float(np.max(np.abs(y)) + 1e-9)
-        if peak > 0.95:
-            y = y * (0.95 / peak)
+
+        def _blend(sig: np.ndarray) -> np.ndarray:
+            m = min(len(sig), len(y2))
+            out = sig[:m] + float(args.mix_gain) * y2[:m]
+            peak = float(np.max(np.abs(out)) + 1e-9)
+            return out * (0.95 / peak) if peak > 0.95 else out
+
+        channel_signals = {k: _blend(v) for k, v in channel_signals.items()}
+        y = _blend(y)
 
     clip_dur = len(y) / sr
     # If sliced from start_sec, adjust offset relative to clip start (nearest downbeat >= start_sec)
@@ -564,38 +755,53 @@ def main() -> int:
     min_freq = float(librosa.midi_to_hz(min_midi))
     max_freq = float(librosa.midi_to_hz(max_midi))
 
-    with tempfile.TemporaryDirectory(prefix="gtab_bp_") as tmp:
-        wav_tmp = Path(tmp) / "input.wav"
-        sf.write(str(wav_tmp), y, sr, subtype="PCM_16")
-        if args.engine == "basic-pitch":
-            raw_events = run_basic_pitch_onnx(
-                wav_tmp,
-                onset_threshold=args.onset_th,
-                frame_threshold=args.frame_th,
-                min_note_len_ms=args.min_len_ms,
-                min_freq=min_freq,
-                max_freq=max_freq,
-            )
-        else:
-            raw_events = run_external_transcriber(wav_tmp, args.engine)
+    def transcribe_signal(sig: np.ndarray) -> list[dict[str, Any]]:
+        with tempfile.TemporaryDirectory(prefix="gtab_bp_") as tmp:
+            wav_tmp = Path(tmp) / "input.wav"
+            sf.write(str(wav_tmp), sig, sr, subtype="PCM_16")
+            if args.engine == "basic-pitch":
+                raw = run_basic_pitch_onnx(
+                    wav_tmp,
+                    onset_threshold=args.onset_th,
+                    frame_threshold=args.frame_th,
+                    min_note_len_ms=args.min_len_ms,
+                    min_freq=min_freq,
+                    max_freq=max_freq,
+                )
+            else:
+                raw = run_external_transcriber(wav_tmp, args.engine)
+        events = suppress_overtone_ghosts(raw, min_amp=args.min_amp)
+        for e in events:
+            e.setdefault("confidence", round(float(e.get("amp", 0.7)), 3))
+            e.setdefault("sources", [args.engine])
+        return events
 
-    cleaned = suppress_overtone_ghosts(raw_events, min_amp=args.min_amp)
-    for e in cleaned:
-        e.setdefault("confidence", round(float(e.get("amp", 0.7)), 3))
-        e.setdefault("sources", [args.engine])
+    per_channel = {name: transcribe_signal(sig)
+                   for name, sig in channel_signals.items()}
+    raw_events = [e for evs in per_channel.values() for e in evs]
+    dual_gate = None
+    if channel_mode == "both":
+        cleaned = merge_channel_events(per_channel["left"], per_channel["right"])
+        dual_gate = dual_guitar_gate(per_channel["left"], per_channel["right"],
+                                     bpm=float(bpm), offset_sec=rel_offset,
+                                     beats_per_bar=args.beats_per_bar)
+    else:
+        cleaned = next(iter(per_channel.values()))
 
     crepe_rep = None
-    if args.crepe:
-        crepe_rep = analyze_lead_with_torchcrepe(
-            y, sr=sr, fmin=min_freq, fmax=max_freq, model=args.crepe_model)
-        crepe_events = [{
+    if args.crepe or args.f0:
+        crepe_rep = analyze_lead_f0(
+            y, sr=sr, fmin=min_freq, fmax=max_freq,
+            engine=args.f0_engine, crepe_model=args.crepe_model)
+        f0_name = crepe_rep.get("engine", "crepe")
+        f0_events = [{
             "start": n["start"], "end": n["end"], "dur": max(0.02, n["end"] - n["start"]),
             "pitch": n["pitch"], "amp": n["conf"], "confidence": n["conf"],
             "bend_semis": n.get("bend_semis", 0.0),
         } for n in crepe_rep["notes"]]
         cleaned = fuse_engine_events(
-            {args.engine: cleaned, "crepe": crepe_events},
-            weights={args.engine: 1.0, "crepe": 0.8},
+            {args.engine: cleaned, f0_name: f0_events},
+            weights={args.engine: 1.0, f0_name: 0.8},
             single_source_min_conf=args.fusion_single_min_conf,
         )
 
@@ -635,7 +841,10 @@ def main() -> int:
         "raw_notes": len(raw_events),
         "cleaned_notes": len(cleaned),
         "bars_generated": len(tab_json["tracks"][0]["measures"]),
+        "channel_mode": channel_mode,
     }
+    if dual_gate is not None:
+        summary["dual_guitar_gate"] = dual_gate
 
     if crepe_rep is not None:
         crepe_path = Path(args.crepe_out) if args.crepe_out else out_p.with_suffix(".crepe.json")
@@ -644,6 +853,7 @@ def main() -> int:
         summary["crepe_notes"] = crepe_rep["note_count"]
         summary["crepe_device"] = crepe_rep["device"]
         summary["crepe_model"] = crepe_rep["model"]
+        summary["f0_engine"] = crepe_rep.get("engine", "crepe")
         summary["fused_notes"] = len(cleaned)
 
     print(json.dumps(summary, ensure_ascii=False, indent=2))
