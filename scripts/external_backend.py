@@ -265,8 +265,11 @@ def run_template_cmd(tmpl: str, placeholders: dict[str, str], *,
         raise BackendError(
             f"{label} command template must contain "
             + " ".join("{" + k + "}" for k in missing))
+    is_win = os.name == "nt"
     argv = []
-    for tok in shlex.split(tmpl):
+    for tok in shlex.split(tmpl, posix=not is_win):
+        if is_win and len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'"):
+            tok = tok[1:-1]
         for k, v in placeholders.items():
             tok = tok.replace("{" + k + "}", v)
         argv.append(tok)
