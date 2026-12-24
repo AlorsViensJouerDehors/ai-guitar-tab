@@ -1875,6 +1875,226 @@ def export_alphatex(spec: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     return "\n".join(lines) + "\n", stats
 
 
+
+# ============================================================================
+# HTML preview: single self-contained file, embedded tab data, no external
+# references. Confidence colour bars + low-confidence filter, section/chord
+# labels, click-a-bar audition and full-track playback via WebAudio
+# Karplus-Strong plucks, tempo slider. Works offline in any browser.
+# ============================================================================
+
+_PREVIEW_TEMPLATE = r"""<!DOCTYPE html>
+<html lang="zh"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>__TITLE__ — tab preview</title>
+<style>
+body{font-family:ui-monospace,Menlo,Consolas,monospace;background:#14161a;color:#e8e8e8;margin:16px}
+h1{font-size:18px} .sub{color:#9aa;font-size:13px}
+.controls{position:sticky;top:0;background:#14161ae8;padding:8px 0;z-index:5;display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+button,select,input{background:#23262d;color:#eee;border:1px solid #444;border-radius:6px;padding:5px 10px}
+button{cursor:pointer} button:hover{border-color:#7ab}
+.bar{display:inline-block;vertical-align:top;margin:4px;padding:6px 8px;border:1px solid #333;border-radius:8px;cursor:pointer;min-width:150px}
+.bar:hover{border-color:#7ab}.bar.playing{outline:2px solid #fc5}
+.bar.low{border-color:#a44}
+.bh{font-size:11px;color:#9cf;display:flex;justify-content:space-between;gap:8px}
+.conf{height:5px;border-radius:3px;background:#333;margin:3px 0}.conf i{display:block;height:100%;border-radius:3px}
+pre{margin:2px 0;font-size:12px;line-height:1.35;white-space:pre}
+.chord{color:#fc5;font-size:11px;min-height:13px}
+#detail{background:#1c1f26;border:1px solid #444;border-radius:8px;padding:10px;margin:10px 0;white-space:pre-wrap}
+.legend{font-size:12px;color:#9aa}
+</style></head><body>
+<h1>__TITLE__ <span class="sub">__ARTIST__ · __TEMPO__ BPM · __KEY__</span></h1>
+<div class="controls">
+ <select id="track"></select>
+ <button id="playTrack">▶ 当前轨</button>
+ <button id="playAll">▶ 全部轨</button>
+ <button id="stop">■ 停止</button>
+ <label>速度 <input id="tempo" type="range" min="40" max="160" value="100"> <span id="tempoV">100%</span></label>
+ <label><input id="lowonly" type="checkbox"> 只看低置信 ≤
+   <input id="lowth" type="range" min="30" max="90" value="60"> <span id="lowthV">0.60</span></label>
+ <label><input id="clickAll" type="checkbox" checked> 点击试听含全部轨</label>
+ <span class="legend">色条 = confidence（绿高→红低）；点击小节试听+详情</span>
+</div>
+<div id="detail">点击任意小节查看详情并试听（WebAudio Karplus-Strong 拨弦合成，离线可用）。</div>
+<div id="grid"></div>
+<script>
+const SPEC = __DATA__;
+let actx = null, master = null, timers = [], sources = [];
+const ksCache = {};
+const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+function ensureCtx(){
+  if(!actx){ actx = new (window.AudioContext || window.webkitAudioContext)();
+    master = actx.createGain(); master.gain.value = 0.9; master.connect(actx.destination); }
+  if(actx.state === "suspended") actx.resume();
+}
+function ksBuffer(pitch){
+  if(ksCache[pitch]) return ksCache[pitch];
+  const freq = 440 * Math.pow(2, (pitch - 69) / 12);
+  const sr = actx.sampleRate, n = Math.floor(sr * 2.5);
+  const buf = actx.createBuffer(1, n, sr), y = buf.getChannelData(0);
+  const p = Math.max(2, Math.round(sr / freq));
+  let seed = 12345 + pitch * 7919;
+  const rnd = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x40000000 - 1;
+  for(let i = 0; i < p; i++) y[i] = rnd();
+  const g = Math.pow(10, -3 / (freq * 1.8));
+  for(let i = p; i < n; i++) y[i] = g * 0.5 * (y[i - p] + (y[i - p + 1] || y[i - p]));
+  ksCache[pitch] = buf;
+  return buf;
+}
+function pluck(pitch, t, vel){
+  const src = actx.createBufferSource(); src.buffer = ksBuffer(pitch);
+  const gn = actx.createGain(); gn.gain.value = vel;
+  const lp = actx.createBiquadFilter(); lp.type = "lowpass"; lp.frequency.value = 4200;
+  src.connect(lp); lp.connect(gn); gn.connect(master);
+  src.start(t); sources.push(src);
+}
+function scheduleMeasure(tr, mi, t0, spb){
+  let t = t0;
+  const meas = tr.measures[mi];
+  if(!meas) return t;
+  for(const b of meas.beats){
+    for(const n of b.n){
+      if(n[1] === "x") continue;
+      pluck(tr.tuning[n[0] - 1] + tr.capo + n[1], t, 0.42);
+    }
+    t += b.d * spb;
+  }
+  return t;
+}
+function barBeats(tr, mi){
+  const meas = tr.measures[mi];
+  return meas ? meas.beats.reduce((a, b) => a + b.d, 0) : 4;
+}
+function confColor(c){ return c == null ? "#555" : "hsl(" + Math.round(c * 120) + ",70%,45%)"; }
+function currentTrack(){ return SPEC.tracks[+document.getElementById("track").value]; }
+function spbNow(){ return 60 / SPEC.tempo / (+document.getElementById("tempo").value / 100); }
+function render(){
+  const tr = currentTrack();
+  const lowOnly = document.getElementById("lowonly").checked;
+  const lowTh = +document.getElementById("lowth").value / 100;
+  const grid = document.getElementById("grid"); grid.innerHTML = "";
+  tr.measures.forEach((m, mi) => {
+    if(lowOnly && !(m.confidence != null && m.confidence <= lowTh)) return;
+    const div = document.createElement("div");
+    div.className = "bar" + (m.confidence != null && m.confidence <= lowTh ? " low" : "");
+    div.id = "bar-" + mi;
+    const chords = m.chords.map(c => c[1]).join(" ");
+    const staff = tr.labels.map(s => s + "|");
+    for(const b of m.beats){
+      const col = Array(tr.tuning.length).fill("-");
+      for(const n of b.n) col[n[0] - 1] = String(n[1]) + (n[2] ? "b" : "");
+      const w = Math.max(3, ...col.map(c => c.length + 1));
+      col.forEach((c, i) => staff[i] += c.padEnd(w, "-"));
+    }
+    div.innerHTML =
+      '<div class="bh"><span>' + (m.section ? "[" + esc(m.section) + "] " : "") + "M" + (mi + 1) + "</span><span>"
+      + (m.confidence != null ? m.confidence.toFixed(2) : "") + "</span></div>"
+      + '<div class="conf"><i style="width:' + (m.confidence != null ? m.confidence * 100 : 0)
+      + "%;background:" + confColor(m.confidence) + '"></i></div>'
+      + '<div class="chord">' + esc(chords) + "</div><pre>" + esc(staff.map(s => s + "|").join("\n")) + "</pre>";
+    div.onclick = () => {
+      ensureCtx(); stopAll();
+      const t0 = actx.currentTime + 0.05, spb = spbNow();
+      if(document.getElementById("clickAll").checked)
+        SPEC.tracks.forEach(t2 => scheduleMeasure(t2, mi, t0, spb));
+      else scheduleMeasure(tr, mi, t0, spb);
+      document.getElementById("detail").textContent =
+        "Track " + tr.name + " · Bar " + (mi + 1) + (m.section ? " [" + m.section + "]" : "")
+        + " · confidence=" + (m.confidence != null ? m.confidence.toFixed(2) : "n/a")
+        + " · chords=" + (m.chords.map(c => c[1] + "@" + (c[0] + 1)).join(" ") || "-") + "\n"
+        + m.beats.map(b => b.d + ":" + (b.n.map(n => n[0] + "弦" + n[1] + "品").join(",") || "rest")).join("  ");
+    };
+    grid.appendChild(div);
+  });
+}
+function stopAll(){
+  timers.forEach(clearTimeout); timers = [];
+  sources.forEach(s => { try { s.stop(); } catch(e) {} });
+  sources = [];
+  document.querySelectorAll(".playing").forEach(e => e.classList.remove("playing"));
+}
+function play(tracksToPlay){
+  ensureCtx(); stopAll();
+  const spb = spbNow(), ref = currentTrack();
+  let t = actx.currentTime + 0.1;
+  ref.measures.forEach((m, mi) => {
+    const start = t;
+    tracksToPlay.forEach(tr => scheduleMeasure(tr, mi, start, spb));
+    t = start + barBeats(ref, mi) * spb;
+    timers.push(setTimeout(() => {
+      document.querySelectorAll(".playing").forEach(e => e.classList.remove("playing"));
+      const el = document.getElementById("bar-" + mi);
+      if(el){ el.classList.add("playing"); el.scrollIntoView({block: "nearest"}); }
+    }, Math.max(0, (start - actx.currentTime) * 1000)));
+  });
+}
+document.getElementById("stop").onclick = stopAll;
+document.getElementById("playTrack").onclick = () => play([currentTrack()]);
+document.getElementById("playAll").onclick = () => play(SPEC.tracks);
+const sel = document.getElementById("track");
+SPEC.tracks.forEach((t, i) => { const o = document.createElement("option"); o.value = i; o.textContent = t.name; sel.appendChild(o); });
+sel.onchange = render;
+document.getElementById("lowonly").onchange = render;
+document.getElementById("lowth").oninput = e => {
+  document.getElementById("lowthV").textContent = (+e.target.value / 100).toFixed(2);
+  if(document.getElementById("lowonly").checked) render();
+};
+document.getElementById("tempo").oninput = e => document.getElementById("tempoV").textContent = e.target.value + "%";
+render();
+</script></body></html>
+"""
+
+
+def build_preview_html(spec: dict[str, Any]) -> str:
+    """Render the single-file HTML preview for a tab.json/.gp5 spec."""
+    import html as _html
+
+    tracks = normalized_tracks(spec)
+    data_tracks = []
+    for tr in tracks:
+        labels = [_midi_pitch_name(p)[:-1] for p in tr["tuning"]]
+        measures = []
+        for meas in tr["measures"]:
+            beats = []
+            chords = []
+            pos = 0.0
+            for beat in meas.get("beats", []):
+                dur = beat_duration_beats(beat.get("d", "4"))
+                if beat.get("chord"):
+                    chords.append([round(pos, 3), str(beat["chord"])])
+                notes = []
+                for entry in beat.get("n", []) or []:
+                    bend = 1 if bend_semitones(note_flag_list(entry)) else 0
+                    notes.append([int(entry[0]), entry[1], bend])
+                beats.append({"d": round(dur, 6), "n": notes})
+                pos += dur
+            measures.append({
+                "section": meas.get("section") or meas.get("marker"),
+                "confidence": meas.get("confidence"),
+                "chords": chords,
+                "beats": beats,
+            })
+        data_tracks.append({
+            "name": tr["name"], "tuning": tr["tuning"], "capo": tr["capo"],
+            "labels": labels, "measures": measures,
+        })
+    data = {
+        "title": spec.get("title", "Untitled"),
+        "artist": spec.get("artist", ""),
+        "tempo": float(spec.get("tempo", 120) or 120),
+        "key": spec.get("key", ""),
+        "tracks": data_tracks,
+    }
+    payload = json.dumps(data, ensure_ascii=False).replace("</", "<\\/") \
+        .replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
+    return (_PREVIEW_TEMPLATE
+            .replace("__TITLE__", _html.escape(str(data["title"])))
+            .replace("__ARTIST__", _html.escape(str(data["artist"])))
+            .replace("__TEMPO__", f"{data['tempo']:g}")
+            .replace("__KEY__", _html.escape(str(data["key"])))
+            .replace("__DATA__", payload))
+
+
 # ============================================================================
 # CLI Subcommands
 # ============================================================================
@@ -2510,6 +2730,25 @@ def cmd_export(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_preview(args: argparse.Namespace) -> int:
+    spec = load_spec_any(Path(args.file))
+    html_doc = build_preview_html(spec)
+    out_p = Path(args.out)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    out_p.write_text(html_doc, encoding="utf-8")
+    tracks = normalized_tracks(spec)
+    print(json.dumps({
+        "preview_html": str(out_p),
+        "bytes": out_p.stat().st_size,
+        "tracks": [t["name"] for t in tracks],
+        "bars": max((len(t["measures"]) for t in tracks), default=0),
+        "confidence_bars": sum(1 for t in tracks for m in t["measures"]
+                               if m.get("confidence") is not None),
+        "external_refs": html_doc.count("http://") + html_doc.count("https://"),
+    }, ensure_ascii=False))
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Guitar Pro 5 (.gp5) inspect/ascii/build/validate/render/verify/export/preview/practice toolkit")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -2573,6 +2812,11 @@ def main() -> int:
     p_exp.add_argument("--include-confidence", action="store_true",
                        help="MusicXML: emit per-measure confidence as direction words (non-standard)")
     p_exp.set_defaults(func=cmd_export)
+
+    p_pre = sub.add_parser("preview", help="Single-file HTML preview: confidence bars, low-confidence filter, click-to-play")
+    p_pre.add_argument("file", help=".gp5 or tab.json (tab.json keeps per-measure confidence)")
+    p_pre.add_argument("-o", "--out", required=True, help="Output .html path")
+    p_pre.set_defaults(func=cmd_preview)
 
     args = parser.parse_args()
     return args.func(args)
