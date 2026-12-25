@@ -74,6 +74,20 @@ class TestCacheKey(unittest.TestCase):
         r_key = ap.stem_cache_dir(self.audio, ap.ROFORMER_CASCADE_MODEL, backend="roformer-cascade")
         self.assertNotEqual(d_key, r_key)
 
+    def test_roformer_pass2_stem_tag_not_shadowed_by_pass1_other(self):
+        # Pass-1 instrumental filenames contain _(Other)_ before the pass-2 stem tag;
+        # the parser must pick the final stem tag rather than matching 'other' first.
+        cases = {
+            "song_(Other)_vocals_mel_band_roformer_(Guitar)_BS-Roformer-SW.wav": "guitar",
+            "song_(Other)_vocals_mel_band_roformer_(Bass)_BS-Roformer-SW.wav": "bass",
+            "song_(Other)_vocals_mel_band_roformer_(Drums)_BS-Roformer-SW.wav": "drums",
+            "song_(Other)_vocals_mel_band_roformer_(Other)_BS-Roformer-SW.wav": "other",
+            "song_(Other)_vocals_mel_band_roformer_(Vocals)_BS-Roformer-SW.wav": "vocals",
+            "unrelated_file.wav": None,
+        }
+        for name, expected in cases.items():
+            self.assertEqual(ap._extract_roformer_stem_name(name), expected, msg=name)
+
 
 if __name__ == "__main__":
     unittest.main()

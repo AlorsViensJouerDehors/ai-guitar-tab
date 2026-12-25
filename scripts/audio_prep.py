@@ -333,6 +333,14 @@ def _resolve_separation_backend(backend: str, model: str) -> tuple[str, str]:
     return backend, model
 
 
+def _extract_roformer_stem_name(filename: str) -> str | None:
+    """Return the final parenthesized stem tag (e.g. 'guitar') from an
+    audio-separator output filename, so pass-1 prefixes like '_(other)_'
+    do not shadow pass-2 stems."""
+    tags = [m for m in re.findall(r"\(([^()]+)\)", filename.lower()) if m in ALL_STEMS]
+    return tags[-1] if tags else None
+
+
 def _separate_roformer_cascade(
     audio_path: Path,
     cache_dir: Path,
@@ -427,13 +435,10 @@ def _separate_roformer_cascade(
         if voc_wav and voc_wav.exists():
             found["vocals"] = voc_wav
         for p in out2:
-            low = p.name.lower()
-            for stem_name in ALL_STEMS:
-                if stem_name == "vocals" and "vocals" in found:
-                    continue
-                if f"({stem_name})" in low:
-                    found[stem_name] = p
-                    break
+            # Match the final stem tag so pass-1 prefixes like "_(other)_" do not shadow pass-2 stems.
+            stem_name = _extract_roformer_stem_name(p.name)
+            if stem_name and not (stem_name == "vocals" and "vocals" in found):
+                found[stem_name] = p
 
         for stem_name in ALL_STEMS:
             if stems != "all" and stem_name not in wanted:
