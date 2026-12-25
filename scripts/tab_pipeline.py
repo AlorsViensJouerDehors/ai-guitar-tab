@@ -132,6 +132,7 @@ def main() -> int:
     draft_json = out_dir / "draft_guitar.tab.json"
     draft_gp5 = out_dir / "draft_guitar.gp5"
     ab_wav = out_dir / "verify_ab_guitar.wav"
+    vote_radar_json = out_dir / "vote_radar.json"
 
     # 1. Audio prep (separation + beat/key/structure)
     prep_cmd = [py, str(SCRIPT_DIR / "audio_prep.py"), "analyze", str(audio_path), "--beats-per-bar", str(args.beats_per_bar),
@@ -197,7 +198,7 @@ def main() -> int:
     if args.backend_instrument:
         tr_cmd += ["--backend-instrument", args.backend_instrument]
     if args.vote:
-        tr_cmd += ["--vote"]
+        tr_cmd += ["--vote", "--vote-radar-out", str(vote_radar_json)]
     if args.crepe or args.f0:
         tr_cmd += ["--f0", "--f0-engine", args.f0_engine,
                    "--crepe-model", args.crepe_model,
@@ -243,9 +244,10 @@ def main() -> int:
         verify_cmd += ["--beat-times", str(prep_json)]
     run_step(verify_cmd, "4/5 Audio Synthesis & Dual-Metric A/B Verification")
 
-    # 5. ASCII preview
+    # 5. ASCII preview (pass draft_json when --vote so [!] / [?] radar badges & details render)
+    ascii_target = draft_json if args.vote else draft_gp5
     run_step(
-        [py, str(SCRIPT_DIR / "gp_tool.py"), "ascii", str(draft_gp5), "--bars", args.ascii_bars],
+        [py, str(SCRIPT_DIR / "gp_tool.py"), "ascii", str(ascii_target), "--bars", args.ascii_bars],
         "5/5 ASCII Tab Preview",
     )
 
@@ -255,6 +257,22 @@ def main() -> int:
     print(f"  Draft JSON: {draft_json}")
     print(f"  Draft GP5 : {draft_gp5}")
     print(f"  Stereo A/B: {ab_wav}")
+    if args.vote and vote_radar_json.exists():
+        radar = json.loads(vote_radar_json.read_text(encoding="utf-8"))
+        tc = radar.get("tier_counts", {})
+        print(f"  Vote Radar: {vote_radar_json}")
+        print(f"    Tiers   : TRUST={tc.get('TRUST', 0)} CHECK={tc.get('CHECK', 0)} "
+              f"CONFLICT={tc.get('CONFLICT', 0)} EMPTY={tc.get('EMPTY', 0)}")
+        top_c = radar.get("top_conflict_bars") or []
+        if top_c:
+            print(f"    Top CONFLICT bars: {', '.join(f'M{b}' for b in top_c[:10])}")
+        triage = radar.get("triage_commands") or []
+        if triage:
+            print("    Suggested LLM triage commands (focus listening/chord-probe on CONFLICT windows):")
+            for item in triage:
+                print(f"      [Bars {item['bars']} | {item['disputed_notes']} disputed]")
+                print(f"        listen     : {item['listen_cmd']}")
+                print(f"        chord-probe: {item['chord_probe_cmd']}")
     return 0
 
 

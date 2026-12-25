@@ -896,7 +896,7 @@ def parse_bar_range(rng: str | None, total_bars: int) -> tuple[int, int]:
     return k, k
 
 
-def render_ascii_tab(song: gp.Song, track_idx: int = 0, bar_start: int = 1, bar_end: int | None = None, bars_per_line: int = 4, uncertain_bars: set[int] | None = None) -> str:
+def render_ascii_tab(song: gp.Song, track_idx: int = 0, bar_start: int = 1, bar_end: int | None = None, bars_per_line: int = 4, uncertain_bars: set[int] | None = None, bar_badges: dict[int, str] | None = None, vote_details: list[str] | None = None) -> str:
     track = song.tracks[track_idx]
     total = len(track.measures)
     b_end = min(total, bar_end or total)
@@ -958,7 +958,11 @@ def render_ascii_tab(song: gp.Song, track_idx: int = 0, bar_start: int = 1, bar_
                 top_lbl = ""
                 if b_i == 0:
                     sec = f"[{hdr.marker.title}]" if (hdr.marker and hdr.marker.title) else ""
-                    top_lbl = f"M{m.number}{sec}" + ("?" if uncertain_bars and m.number in uncertain_bars else "")
+                    if bar_badges and m.number in bar_badges:
+                        badge = bar_badges[m.number]
+                    else:
+                        badge = "?" if uncertain_bars and m.number in uncertain_bars else ""
+                    top_lbl = f"M{m.number}{sec}{badge}"
                 if b.effect and b.effect.chord and b.effect.chord.name:
                     top_lbl = (top_lbl + " " + b.effect.chord.name).strip()
                 pm_tok = ("PM" if has_pm else "").ljust(w)
@@ -997,6 +1001,10 @@ def render_ascii_tab(song: gp.Song, track_idx: int = 0, bar_start: int = 1, bar_
         lines_out.extend(str_lines)
         lines_out.append(rhy_line.rstrip())
 
+    if vote_details:
+        lines_out.append("")
+        lines_out.append(f"--- Vote Disagreement Radar (Bars {bar_start}-{b_end}) ---")
+        lines_out.extend(vote_details)
     return "\n".join(lines_out)
 
 
@@ -1915,6 +1923,12 @@ button{cursor:pointer} button:hover{border-color:#7ab}
 .bar{display:inline-block;vertical-align:top;margin:4px;padding:6px 8px;border:1px solid #333;border-radius:8px;cursor:pointer;min-width:150px}
 .bar:hover{border-color:#7ab}.bar.playing{outline:2px solid #fc5}
 .bar.low{border-color:#a44}
+.bar.conflict{border-color:#e55;background:#261618}
+.bar.check{border-color:#d93;background:#231f14}
+.badge{font-size:10px;padding:1px 5px;border-radius:4px;margin-left:4px;font-weight:700}
+.badge.conflict{background:#a22;color:#fff}
+.badge.check{background:#862;color:#fff}
+.badge.trust{background:#263;color:#cfc}
 .bh{font-size:11px;color:#9cf;display:flex;justify-content:space-between;gap:8px}
 .conf{height:5px;border-radius:3px;background:#333;margin:3px 0}.conf i{display:block;height:100%;border-radius:3px}
 pre{margin:2px 0;font-size:12px;line-height:1.35;white-space:pre}
@@ -1931,6 +1945,7 @@ pre{margin:2px 0;font-size:12px;line-height:1.35;white-space:pre}
  <label>速度 <input id="tempo" type="range" min="40" max="160" value="100"> <span id="tempoV">100%</span></label>
  <label><input id="lowonly" type="checkbox"> 只看低置信 ≤
    <input id="lowth" type="range" min="30" max="90" value="60"> <span id="lowthV">0.60</span></label>
+ <label><input id="voteonly" type="checkbox"> 只看分歧 (CONFLICT/CHECK)</label>
  <label><input id="clickAll" type="checkbox" checked> 点击试听含全部轨</label>
  <span class="legend">色条 = confidence（绿高→红低）；点击小节试听+详情</span>
 </div>
@@ -1990,12 +2005,19 @@ function spbNow(){ return 60 / SPEC.tempo / (+document.getElementById("tempo").v
 function render(){
   const tr = currentTrack();
   const lowOnly = document.getElementById("lowonly").checked;
+  const voteOnly = document.getElementById("voteonly").checked;
   const lowTh = +document.getElementById("lowth").value / 100;
   const grid = document.getElementById("grid"); grid.innerHTML = "";
   tr.measures.forEach((m, mi) => {
+    const vt = m.vote ? m.vote.tier : null;
     if(lowOnly && !(m.confidence != null && m.confidence <= lowTh)) return;
+    if(voteOnly && !(vt === "CONFLICT" || vt === "CHECK")) return;
     const div = document.createElement("div");
-    div.className = "bar" + (m.confidence != null && m.confidence <= lowTh ? " low" : "");
+    let cls = "bar";
+    if(vt === "CONFLICT") cls += " conflict";
+    else if(vt === "CHECK") cls += " check";
+    else if(m.confidence != null && m.confidence <= lowTh) cls += " low";
+    div.className = cls;
     div.id = "bar-" + mi;
     const chords = m.chords.map(c => c[1]).join(" ");
     const staff = tr.labels.map(s => s + "|");
@@ -2005,8 +2027,11 @@ function render(){
       const w = Math.max(3, ...col.map(c => c.length + 1));
       col.forEach((c, i) => staff[i] += c.padEnd(w, "-"));
     }
+    const vBadge = vt === "CONFLICT" ? '<span class="badge conflict">[!] CONFLICT</span>'
+      : vt === "CHECK" ? '<span class="badge check">[?] CHECK</span>'
+      : vt === "TRUST" ? '<span class="badge trust">[✓] TRUST</span>' : "";
     div.innerHTML =
-      '<div class="bh"><span>' + (m.section ? "[" + esc(m.section) + "] " : "") + "M" + (mi + 1) + "</span><span>"
+      '<div class="bh"><span>' + (m.section ? "[" + esc(m.section) + "] " : "") + "M" + (mi + 1) + vBadge + "</span><span>"
       + (m.confidence != null ? m.confidence.toFixed(2) : "") + "</span></div>"
       + '<div class="conf"><i style="width:' + (m.confidence != null ? m.confidence * 100 : 0)
       + "%;background:" + confColor(m.confidence) + '"></i></div>'
@@ -2017,11 +2042,26 @@ function render(){
       if(document.getElementById("clickAll").checked)
         SPEC.tracks.forEach(t2 => scheduleMeasure(t2, mi, t0, spb));
       else scheduleMeasure(tr, mi, t0, spb);
+      let voteTxt = "";
+      if(m.vote){
+        const tv = m.vote.total_voters || 3, mv = m.vote.min_votes || 2;
+        voteTxt = "\nVote Radar: " + m.vote.tier
+          + " (" + tv + "/" + tv + ":" + m.vote.unanimous
+          + ", " + mv + "/" + tv + ":" + m.vote.majority
+          + ", 1/" + tv + ":" + m.vote.disputed
+          + ", agree=" + Math.round((m.vote.agreement_ratio || 0) * 100) + "%)";
+        if(m.vote.disputed_notes && m.vote.disputed_notes.length){
+          voteTxt += "\nDisputed (1/" + tv + "): " + m.vote.disputed_notes.map(
+            d => "beat " + d.beat + " " + d.note + " [" + (d.sources || []).join("+") + "]"
+          ).join(" | ");
+        }
+      }
       document.getElementById("detail").textContent =
         "Track " + tr.name + " · Bar " + (mi + 1) + (m.section ? " [" + m.section + "]" : "")
         + " · confidence=" + (m.confidence != null ? m.confidence.toFixed(2) : "n/a")
         + " · chords=" + (m.chords.map(c => c[1] + "@" + (c[0] + 1)).join(" ") || "-") + "\n"
-        + m.beats.map(b => b.d + ":" + (b.n.map(n => n[0] + "弦" + n[1] + "品").join(",") || "rest")).join("  ");
+        + m.beats.map(b => b.d + ":" + (b.n.map(n => n[0] + "弦" + n[1] + "品").join(",") || "rest")).join("  ")
+        + voteTxt;
     };
     grid.appendChild(div);
   });
@@ -2054,6 +2094,7 @@ const sel = document.getElementById("track");
 SPEC.tracks.forEach((t, i) => { const o = document.createElement("option"); o.value = i; o.textContent = t.name; sel.appendChild(o); });
 sel.onchange = render;
 document.getElementById("lowonly").onchange = render;
+document.getElementById("voteonly").onchange = render;
 document.getElementById("lowth").oninput = e => {
   document.getElementById("lowthV").textContent = (+e.target.value / 100).toFixed(2);
   if(document.getElementById("lowonly").checked) render();
@@ -2090,6 +2131,7 @@ def build_preview_html(spec: dict[str, Any]) -> str:
             measures.append({
                 "section": meas.get("section") or meas.get("marker"),
                 "confidence": meas.get("confidence"),
+                "vote": meas.get("vote"),
                 "chords": chords,
                 "beats": beats,
             })
@@ -2259,9 +2301,11 @@ def cmd_ascii(args: argparse.Namespace) -> int:
     song = load_song_any(path)
     b_start, b_end = parse_bar_range(args.bars, len(song.measureHeaders))
     uncertain: set[int] = set()
+    bar_badges: dict[int, str] = {}
+    vote_details: list[str] = []
     if path.suffix.lower() == ".json":
-        # tab.json measures may carry per-bar confidence (0..1) / uncertain flags;
-        # low-confidence bars get a '?' marker in the ASCII header.
+        # tab.json measures may carry per-bar confidence (0..1), uncertain flags,
+        # or --vote disagreement radar metadata (CONFLICT -> [!], CHECK -> [?]).
         try:
             spec = json.loads(path.read_text(encoding="utf-8"))
             track_spec = spec["tracks"][args.track]
@@ -2269,9 +2313,42 @@ def cmd_ascii(args: argparse.Namespace) -> int:
                 conf = bar.get("confidence")
                 if bar.get("uncertain") or (isinstance(conf, (int, float)) and conf < 0.55):
                     uncertain.add(i)
+                v = bar.get("vote")
+                if isinstance(v, dict):
+                    tier = v.get("tier")
+                    if tier == "CONFLICT":
+                        bar_badges[i] = "[!]"
+                    elif tier == "CHECK":
+                        bar_badges[i] = "[?]"
+                    if b_start <= i <= b_end and tier in ("CONFLICT", "CHECK"):
+                        tv = int(v.get("total_voters", 3))
+                        mv = int(v.get("min_votes", 2))
+                        agree_pct = int(round(float(v.get("agreement_ratio", 0.0)) * 100))
+                        tag = "[!]" if tier == "CONFLICT" else "[?]"
+                        dis_list = v.get("disputed_notes") or []
+                        dis_str = ""
+                        if dis_list:
+                            parts = [
+                                f"b{d.get('beat')} {d.get('note')}({','.join(d.get('sources') or [])})"
+                                for d in dis_list[:6]
+                            ]
+                            if len(dis_list) > 6:
+                                parts.append(f"+{len(dis_list) - 6} more")
+                            dis_str = " | disputed: " + ", ".join(parts)
+                        vote_details.append(
+                            f"  M{i:<3d} {tag} {tier:<8s} "
+                            f"({tv}/{tv}:{v.get('unanimous', 0)} {mv}/{tv}:{v.get('majority', 0)} "
+                            f"1/{tv}:{v.get('disputed', 0)}, agree={agree_pct}%){dis_str}"
+                        )
         except Exception:
             uncertain = set()
-    print(render_ascii_tab(song, track_idx=args.track, bar_start=b_start, bar_end=b_end, bars_per_line=args.bars_per_line, uncertain_bars=uncertain))
+            bar_badges = {}
+            vote_details = []
+    print(render_ascii_tab(
+        song, track_idx=args.track, bar_start=b_start, bar_end=b_end,
+        bars_per_line=args.bars_per_line, uncertain_bars=uncertain,
+        bar_badges=bar_badges or None, vote_details=vote_details or None,
+    ))
     return 0
 
 

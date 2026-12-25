@@ -872,6 +872,224 @@ def quantize_events_to_tab_json(
         ],
     }
 
+
+def _merge_bar_windows(bars: list[int], max_span: int = 8, max_gap: int = 2) -> list[tuple[int, int]]:
+    """Group nearby conflict bars into contiguous review windows <= max_span bars."""
+    if not bars:
+        return []
+    ordered = sorted(set(bars))
+    windows: list[tuple[int, int]] = []
+    s = e = ordered[0]
+    for b in ordered[1:]:
+        if b - e <= max_gap + 1 and (b - s + 1) <= max_span:
+            e = b
+        else:
+            windows.append((s, e))
+            s = e = b
+    windows.append((s, e))
+    return windows
+
+
+def build_vote_radar(
+    accepted: list[dict[str, Any]],
+    disputed: list[dict[str, Any]],
+    *,
+    bpm: float,
+    offset_sec: float,
+    n_bars: int,
+    beats_per_bar: int = 4,
+    total_voters: int = 3,
+    min_votes: int = 2,
+    voters: list[str] | None = None,
+    audio_path: str | None = None,
+    bar1_offset_global: float | None = None,
+    clip_start_sec: float = 0.0,
+) -> dict[str, Any]:
+    """Build per-bar disagreement radar from multi-engine voting results.
+
+    Classifies each bar into:
+      - TRUST    (green): zero disputed notes and agreement_ratio >= 0.80
+      - CONFLICT (red)  : heavy disagreement (disputed >= 2 and agree < 0.55,
+                          or disputed > accepted, or 0 unanimous with disputed >= 1)
+      - CHECK    (amber): moderate disagreement / majority-only bars
+      - EMPTY           : no voted or disputed events in this bar
+
+    Also produces ready-to-run audio_prep.py ``listen`` and ``chord-probe``
+    triage commands for top CONFLICT bar windows so multimodal LLMs focus
+    ear-checking effort where engines actually disagree.
+    """
+    beat_dur = 60.0 / float(bpm)
+    bar_dur = beat_dur * beats_per_bar
+    n_bars = max(1, int(n_bars))
+    per_bar_acc: dict[int, list[dict[str, Any]]] = {b: [] for b in range(1, n_bars + 1)}
+    per_bar_dis: dict[int, list[dict[str, Any]]] = {b: [] for b in range(1, n_bars + 1)}
+
+    def _bar_and_beat(t_sec: float) -> tuple[int, float] | None:
+        rel = float(t_sec) - float(offset_sec)
+        if rel < -0.25 * beat_dur:
+            return None
+        b_idx = max(0, int(rel // bar_dur))
+        bar_num = b_idx + 1
+        if bar_num > n_bars:
+            return None
+        beat_in_bar = max(0.0, (rel - b_idx * bar_dur) / beat_dur) + 1.0
+        return bar_num, round(beat_in_bar, 2)
+
+    for ev in accepted:
+        loc = _bar_and_beat(ev["start"])
+        if loc is not None:
+            bar_num, beat_pos = loc
+            per_bar_acc[bar_num].append({**ev, "_beat": beat_pos})
+
+    for ev in disputed:
+        loc = _bar_and_beat(ev["start"])
+        if loc is not None:
+            bar_num, beat_pos = loc
+            per_bar_dis[bar_num].append({**ev, "_beat": beat_pos})
+
+    bars_report: list[dict[str, Any]] = []
+    tier_counts = {"TRUST": 0, "CHECK": 0, "CONFLICT": 0, "EMPTY": 0}
+    conflict_bars: list[int] = []
+    check_bars: list[int] = []
+    trust_bars: list[int] = []
+
+    for b in range(1, n_bars + 1):
+        acc = per_bar_acc[b]
+        dis = per_bar_dis[b]
+        unanimous = sum(1 for e in acc if int(e.get("votes", min_votes)) >= total_voters)
+        majority = len(acc) - unanimous
+        disputed_n = len(dis)
+        total_n = unanimous + majority + disputed_n
+        if total_n == 0:
+            tier = "EMPTY"
+            agree = 1.0
+        else:
+            agree = round((unanimous + 0.6 * majority) / total_n, 3)
+            if (disputed_n > len(acc)
+                    or (unanimous == 0 and disputed_n >= 1)
+                    or (disputed_n >= 2 and agree < 0.55)):
+                tier = "CONFLICT"
+            elif disputed_n == 0 and agree >= 0.80:
+                tier = "TRUST"
+            else:
+                tier = "CHECK"
+
+        tier_counts[tier] += 1
+        if tier == "CONFLICT":
+            conflict_bars.append(b)
+        elif tier == "CHECK":
+            check_bars.append(b)
+        elif tier == "TRUST":
+            trust_bars.append(b)
+
+        disputed_notes = [
+            {
+                "beat": e["_beat"],
+                "pitch": int(e["pitch"]),
+                "note": midi_to_name(int(e["pitch"])),
+                "sources": list(e.get("sources", [])),
+                "votes": int(e.get("votes", 1)),
+                "amp": round(float(e.get("amp", e.get("confidence", 0.5))), 2),
+            }
+            for e in sorted(dis, key=lambda x: (x["_beat"], x["pitch"]))
+        ]
+        bars_report.append({
+            "bar": b,
+            "tier": tier,
+            "unanimous": unanimous,
+            "majority": majority,
+            "disputed": disputed_n,
+            "accepted": len(acc),
+            "agreement_ratio": agree,
+            "summary": f"{total_voters}/{total_voters}:{unanimous} {min_votes}/{total_voters}:{majority} 1/{total_voters}:{disputed_n}",
+            "disputed_notes": disputed_notes,
+        })
+
+    # Rank conflict bars by severity (more disputed notes, lower agreement ratio)
+    bar_by_num = {r["bar"]: r for r in bars_report}
+    top_conflict_bars = sorted(
+        conflict_bars,
+        key=lambda b: (-bar_by_num[b]["disputed"], bar_by_num[b]["agreement_ratio"], b),
+    )
+
+    # Build ready-to-run listen / chord-probe triage commands for conflict windows
+    audio_ref = audio_path or "<guitar.wav>"
+    global_t0 = float(bar1_offset_global if bar1_offset_global is not None else (clip_start_sec + offset_sec))
+    triage_commands: list[dict[str, Any]] = []
+    for w_start, w_end in _merge_bar_windows(conflict_bars, max_span=8, max_gap=2)[:6]:
+        win_start_sec = max(0.0, clip_start_sec + offset_sec + (w_start - 1) * bar_dur - 0.5)
+        win_dur_sec = min(28.0, round((w_end - w_start + 1) * bar_dur + 1.0, 1))
+        bar_spec = f"{w_start}" if w_start == w_end else f"{w_start}-{w_end}"
+        win_disputed = sum(bar_by_num[b]["disputed"] for b in range(w_start, w_end + 1))
+        triage_commands.append({
+            "bars": bar_spec,
+            "bar_start": w_start,
+            "bar_end": w_end,
+            "disputed_notes": win_disputed,
+            "start_sec": round(win_start_sec, 2),
+            "duration_sec": win_dur_sec,
+            "listen_cmd": (
+                f'python scripts/audio_prep.py listen "{audio_ref}" '
+                f'--start {win_start_sec:.2f} --duration {win_dur_sec:.1f} '
+                f'--speed 0.70 --click-bpm {bpm:.2f} --click-offset {global_t0:.4f}'
+            ),
+            "chord_probe_cmd": (
+                f'python scripts/audio_prep.py chord-probe "{audio_ref}" '
+                f'--bpm {bpm:.2f} --bar1-offset {global_t0:.4f} --bars {bar_spec}'
+            ),
+        })
+
+    return {
+        "voters": list(voters) if voters is not None else [],
+        "total_voters": total_voters,
+        "min_votes": min_votes,
+        "bpm": round(float(bpm), 2),
+        "bar1_offset_sec": round(global_t0, 4),
+        "n_bars": n_bars,
+        "tier_counts": tier_counts,
+        "conflict_bars": conflict_bars,
+        "top_conflict_bars": top_conflict_bars[:12],
+        "check_bars": check_bars,
+        "trust_bars": trust_bars,
+        "triage_commands": triage_commands,
+        "bars": bars_report,
+    }
+
+
+def attach_vote_radar_to_tab_json(tab_json: dict[str, Any], vote_radar: dict[str, Any]) -> None:
+    """Attach compact per-bar vote metadata onto tab_json measures and top-level summary."""
+    tracks = tab_json.get("tracks") or []
+    if tracks:
+        measures = tracks[0].get("measures") or []
+        by_bar = {r["bar"]: r for r in vote_radar.get("bars", [])}
+        for idx, meas in enumerate(measures, start=1):
+            info = by_bar.get(idx)
+            if not info:
+                continue
+            meas["vote"] = {
+                "tier": info["tier"],
+                "unanimous": info["unanimous"],
+                "majority": info["majority"],
+                "disputed": info["disputed"],
+                "agreement_ratio": info["agreement_ratio"],
+                "total_voters": vote_radar.get("total_voters", 3),
+                "min_votes": vote_radar.get("min_votes", 2),
+                "disputed_notes": info["disputed_notes"],
+            }
+            if info["tier"] == "CONFLICT":
+                meas["uncertain"] = True
+    tab_json["vote_radar"] = {
+        "voters": vote_radar.get("voters", []),
+        "total_voters": vote_radar.get("total_voters", 3),
+        "min_votes": vote_radar.get("min_votes", 2),
+        "tier_counts": vote_radar.get("tier_counts", {}),
+        "conflict_bars": vote_radar.get("conflict_bars", []),
+        "top_conflict_bars": vote_radar.get("top_conflict_bars", []),
+        "check_bars": vote_radar.get("check_bars", []),
+        "trust_bars": vote_radar.get("trust_bars", []),
+        "triage_commands": vote_radar.get("triage_commands", []),
+    }
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Basic Pitch ONNX + TorchCREPE guitar/bass transcriber -> draft.tab.json")
     parser.add_argument("audio", help="Path to isolated guitar.wav (or bass.wav / song audio)")
@@ -947,6 +1165,7 @@ def main() -> int:
                              "0.55 deleted whole passages since Basic Pitch amp median is ~0.5)")
     parser.add_argument("--crepe-out", help="Optional JSON path for F0 lead contour report")
     parser.add_argument("--raw-events-out", help="Optional JSON path for raw cleaned note events")
+    parser.add_argument("--vote-radar-out", help="Optional JSON path for per-bar vote disagreement radar (when --vote is enabled)")
     args = parser.parse_args()
 
     # Preflight external backends BEFORE loading audio / any separation
@@ -1099,6 +1318,7 @@ def main() -> int:
         return next(iter(per.values()))
 
     dual_gate = None
+    vote_details = None
     if args.vote:
         # 2-of-3 vote: basic-pitch + harmonica + external (benchmark
         # 2026-12-25; union/intersection generally lost). Each source
@@ -1106,10 +1326,12 @@ def main() -> int:
         vote_sources = {eng: transcribe_engine(eng)
                         for eng in ("basic-pitch", "harmonica", "external")}
         raw_events = [e for evs in vote_sources.values() for e in evs]
-        cleaned = eb.vote_events(vote_sources, min_votes=2)
+        vote_details = eb.vote_events_detailed(vote_sources, min_votes=2)
+        cleaned = list(vote_details["accepted"])
         print(f"[transcribe] vote 2-of-3: "
               + ", ".join(f"{k}={len(v)}" for k, v in vote_sources.items())
-              + f" -> {len(cleaned)} notes", file=sys.stderr)
+              + f" -> {len(cleaned)} accepted, {len(vote_details['disputed'])} disputed",
+              file=sys.stderr)
     else:
         per_channel = {name: transcribe_signal(sig)
                        for name, sig in channel_signals.items()}
@@ -1189,6 +1411,41 @@ def main() -> int:
 
     out_p = Path(args.out)
     out_p.parent.mkdir(parents=True, exist_ok=True)
+
+    vote_radar = None
+    vote_radar_path = None
+    if vote_details is not None:
+        vote_radar = build_vote_radar(
+            vote_details["accepted"],
+            vote_details["disputed"],
+            bpm=float(bpm),
+            offset_sec=rel_offset,
+            n_bars=len(tab_json["tracks"][0]["measures"]),
+            beats_per_bar=args.beats_per_bar,
+            total_voters=vote_details["total_voters"],
+            min_votes=vote_details["min_votes"],
+            voters=vote_details["voters"],
+            audio_path=str(src),
+            bar1_offset_global=offset_global,
+            clip_start_sec=float(start_sec or 0.0),
+        )
+        attach_vote_radar_to_tab_json(tab_json, vote_radar)
+        tc = vote_radar["tier_counts"]
+        print(
+            f"[vote-radar] TRUST={tc['TRUST']} CHECK={tc['CHECK']} "
+            f"CONFLICT={tc['CONFLICT']} EMPTY={tc['EMPTY']}"
+            + (f" | top_conflict={vote_radar['top_conflict_bars'][:8]}"
+               if vote_radar["top_conflict_bars"] else ""),
+            file=sys.stderr,
+        )
+        if args.vote_radar_out:
+            vote_radar_path = Path(args.vote_radar_out)
+            vote_radar_path.parent.mkdir(parents=True, exist_ok=True)
+            vote_radar_path.write_text(
+                json.dumps(vote_radar, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+
     out_p.write_text(json.dumps(tab_json, ensure_ascii=False, indent=2), encoding="utf-8")
 
     summary: dict[str, Any] = {
@@ -1205,6 +1462,16 @@ def main() -> int:
         summary["vote"] = {"sources": ["basic-pitch", "harmonica",
                                        "external"],
                            "min_votes": 2, "model_size": model_size}
+    if vote_radar is not None:
+        summary["vote_radar"] = {
+            "tier_counts": vote_radar["tier_counts"],
+            "conflict_bars": vote_radar["conflict_bars"],
+            "top_conflict_bars": vote_radar["top_conflict_bars"],
+            "check_bars": vote_radar["check_bars"],
+            "trust_bars": vote_radar["trust_bars"],
+            "triage_commands": vote_radar["triage_commands"],
+            **({"radar_json": str(vote_radar_path)} if vote_radar_path else {}),
+        }
     if args.engine != "basic-pitch":
         summary["backend"] = {"protocol": eb.PROTOCOL_VERSION,
                               "weights": args.weights,

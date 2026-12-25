@@ -353,20 +353,21 @@ def run_template_cmd(tmpl: str, placeholders: dict[str, str], *,
 
 
 # ---------------------------------------------------------------- vote fusion
-def vote_events(sources: dict[str, list[dict[str, Any]]],
-                min_votes: int = 2,
-                tol_sec: float = 0.06) -> list[dict[str, Any]]:
-    """Majority-vote fusion across transcription engines (default 2-of-3).
+def vote_events_detailed(sources: dict[str, list[dict[str, Any]]],
+                         min_votes: int = 2,
+                         tol_sec: float = 0.06) -> dict[str, Any]:
+    """Majority-vote fusion returning both accepted (>= min_votes) and
+    disputed (1 .. min_votes-1) clusters for per-bar disagreement analysis.
 
     Same-pitch onsets within ``tol_sec`` from distinct sources cluster;
-    clusters backed by >= ``min_votes`` sources survive. Benchmark
-    2026-12-25 (four true-GT songs): 2-of-3 voting was the only fusion
-    with cross-song stable gain (Crazy Train .577, +.063 over the best
-    single engine); plain union/intersection generally lost. Output
-    events carry ``sources`` (the voters) and ``votes``.
+    clusters backed by >= ``min_votes`` sources go to ``accepted`` while
+    under-threshold clusters go to ``disputed`` so downstream review/LLM
+    triage can inspect which engine proposed each dropped note.
     """
     if min_votes < 1:
         raise BackendError("min_votes must be >= 1")
+    voters = sorted(sources.keys())
+    total_voters = len(voters)
     tagged: list[dict[str, Any]] = []
     for src_name, evs in sources.items():
         for e in evs:
@@ -385,11 +386,10 @@ def vote_events(sources: dict[str, list[dict[str, Any]]],
                     break
         if not placed:
             clusters.append([ev])
-    out: list[dict[str, Any]] = []
+    accepted: list[dict[str, Any]] = []
+    disputed: list[dict[str, Any]] = []
     for cl in clusters:
         srcs = sorted({c["_src"] for c in cl})
-        if len(srcs) < min_votes:
-            continue
         base = max(cl, key=lambda c: float(c.get("confidence",
                                                   c.get("amp", 0.5))))
         merged = {k: v for k, v in base.items() if not k.startswith("_")}
@@ -401,6 +401,33 @@ def vote_events(sources: dict[str, list[dict[str, Any]]],
                 for c in cl) / len(cl), 3)
         merged["sources"] = srcs
         merged["votes"] = len(srcs)
-        out.append(merged)
-    out.sort(key=lambda x: (x["start"], x["pitch"]))
-    return out
+        merged["vote_total"] = total_voters
+        if len(srcs) >= min_votes:
+            accepted.append(merged)
+        else:
+            disputed.append(merged)
+    accepted.sort(key=lambda x: (x["start"], x["pitch"]))
+    disputed.sort(key=lambda x: (x["start"], x["pitch"]))
+    return {
+        "accepted": accepted,
+        "disputed": disputed,
+        "voters": voters,
+        "total_voters": total_voters,
+        "min_votes": min_votes,
+    }
+
+
+def vote_events(sources: dict[str, list[dict[str, Any]]],
+                min_votes: int = 2,
+                tol_sec: float = 0.06) -> list[dict[str, Any]]:
+    """Majority-vote fusion across transcription engines (default 2-of-3).
+
+    Same-pitch onsets within ``tol_sec`` from distinct sources cluster;
+    clusters backed by >= ``min_votes`` sources survive. Benchmark
+    2026-12-25 (four true-GT songs): 2-of-3 voting was the only fusion
+    with cross-song stable gain (Crazy Train .577, +.063 over the best
+    single engine); plain union/intersection generally lost. Output
+    events carry ``sources`` (the voters), ``votes``, and ``vote_total``.
+    """
+    return vote_events_detailed(
+        sources, min_votes=min_votes, tol_sec=tol_sec)["accepted"]
